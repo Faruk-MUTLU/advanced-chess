@@ -21,15 +21,13 @@ SITE = (os.getenv("SITE") or "chess.com").strip().lower()
 TIME_CONTROL = (os.getenv("TIME_CONTROL") or "10+0").strip()
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/usr/games/stockfish")
 CLOUDFLARED_PATH = os.getenv("CLOUDFLARED_PATH", "./bin/cloudflared")
-NGROK_PATH = os.getenv("NGROK_PATH", "./bin/ngrok")
 MAX_GAMES = max(1, int((os.getenv("MAX_GAMES") or "1").strip()))
 ACCURACY_PROFILE = (os.getenv("ACCURACY_PROFILE") or "70-80").strip()
 LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
 
 # Sabit panel linki ayarları (GitHub Secrets üzerinden verilir)
 PANEL_TOKEN_ENV = (os.getenv("PANEL_TOKEN") or "").strip()
-NGROK_AUTHTOKEN = (os.getenv("NGROK_AUTHTOKEN") or "").strip()
-NGROK_DOMAIN = (os.getenv("NGROK_DOMAIN") or "").strip()
+SERVEO_SUBDOMAIN = (os.getenv("SERVEO_SUBDOMAIN") or "").strip()
 CF_TUNNEL_TOKEN = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
 CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
 
@@ -345,8 +343,7 @@ async function poll() {
   try {
     const qs = TOKEN ? ("?k=" + encodeURIComponent(TOKEN) + "&t=" + Date.now()) : ("?t=" + Date.now());
     const res = await fetch("/state.json" + qs, {
-      cache: "no-store",
-      headers: { "ngrok-skip-browser-warning": "true" }
+      cache: "no-store"
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
@@ -366,7 +363,7 @@ poll();
 
 
 class LiveDashboard:
-    """Botun durumunu bellekte tutar; sabit link (Cloudflare/Ngrok) veya yedek tünellerle yayınlar."""
+    """Botun durumunu bellekte tutar; sabit link (Serveo/Cloudflare) veya yedek tünellerle yayınlar."""
 
     def __init__(self, port: int = 6080):
         self.port = port
@@ -528,10 +525,7 @@ class LiveDashboard:
             try:
                 req = urllib.request.Request(
                     f"{url.rstrip('/')}/health",
-                    headers={
-                        "User-Agent": "Mozilla/5.0",
-                        "ngrok-skip-browser-warning": "true",
-                    },
+                    headers={"User-Agent": "Mozilla/5.0"},
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     if b"ok" in resp.read():
@@ -589,57 +583,36 @@ class LiveDashboard:
         print("[!] Cloudflare sabit tünel bağlanamadı, yedek tünele geçiliyor...", flush=True)
         return ""
 
-    def _start_ngrok_static_tunnel(self) -> str:
-        if not NGROK_AUTHTOKEN or not NGROK_DOMAIN or not os.path.exists(NGROK_PATH):
+    def _start_serveo_static_tunnel(self) -> str:
+        if not SERVEO_SUBDOMAIN:
             return ""
-        clean_domain = re.sub(r"^https?://", "", NGROK_DOMAIN).split("/")[0].strip()
-        if not clean_domain:
-            return ""
-
-        log_path = "/tmp/ngrok_panel.log"
-        try:
-            log_file = open(log_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                [
-                    NGROK_PATH, "http", f"http://127.0.0.1:{self.port}",
-                    "--authtoken", NGROK_AUTHTOKEN,
-                    "--domain", clean_domain,
-                    "--log", "stdout",
-                    "--log-format", "logfmt",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-        except Exception as e:
-            print(f"[!] Ngrok başlatılamadı: {e}", flush=True)
+        clean_sub = re.sub(r"^https?://", "", SERVEO_SUBDOMAIN).split("/")[0].strip().lower()
+        clean_sub = re.sub(r"\.(serveo\.net|serveousercontent\.com)$", "", clean_sub)
+        clean_sub = re.sub(r"[^a-z0-9-]", "", clean_sub).strip("-")
+        if not clean_sub:
             return ""
 
-        target_url = f"https://{clean_domain}"
-        started = False
-        for _ in range(14):
-            if proc.poll() is not None:
-                break
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-                if "started tunnel" in content or clean_domain in content:
-                    started = True
-                    break
-            except Exception:
-                pass
-            time.sleep(1.0)
-
-        if started and self._verify_tunnel(target_url, attempts=5):
-            self.tunnel_proc = proc
-            return target_url
-
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        print("[!] Ngrok sabit link doğrulanamadı, yedek tünele geçiliyor...", flush=True)
-        return ""
+        print(f"[*] Serveo sabit alt alan adı bağlanıyor ({clean_sub})...", flush=True)
+        cmd = [
+            "ssh", "-T",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=10",
+            "-R", f"{clean_sub}:80:127.0.0.1:{self.port}",
+            "serveo.net",
+        ]
+        url = self._try_tunnel_cmd(
+            cmd,
+            "/tmp/serveo_panel.log",
+            r"https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)",
+            wait_sec=14,
+            verify=True,
+        )
+        if not url:
+            print("[!] Serveo sabit link yanıt vermedi, yedek tünele geçiliyor...", flush=True)
+        return url
 
     def _try_tunnel_cmd(self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True) -> str:
         try:
@@ -659,7 +632,8 @@ class LiveDashboard:
                 break
             try:
                 with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    m = re.search(url_pattern, f.read())
+                    clean_log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read())
+                    m = re.search(url_pattern, clean_log)
                 if m:
                     cand = m.group(0)
                     if not verify or self._verify_tunnel(cand):
@@ -697,9 +671,9 @@ class LiveDashboard:
             print("================================================================", flush=True)
             return
 
-        # 2) Öncelik: Ngrok Ücretsiz Sabit Alan Adı
+        # 2) Öncelik: Serveo Ücretsiz Sabit Alt Alan Adı
         if not url:
-            url = self._start_ngrok_static_tunnel()
+            url = self._start_serveo_static_tunnel()
 
         # 3) Yedek: Geçici rastgele tüneller (sabit link tanımlı değilse)
         if not url and os.path.exists(CLOUDFLARED_PATH):
