@@ -5,21 +5,25 @@ import time
 import math
 import random
 import re
+import secrets
+import string
+import subprocess
+import threading
 import traceback
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 import chess
 import chess.engine
 from patchright.sync_api import sync_playwright
 
-try:
-    import mss
-except Exception:
-    mss = None
-
 SITE = (os.getenv("SITE") or "chess.com").strip().lower()
 TIME_CONTROL = (os.getenv("TIME_CONTROL") or "10+0").strip()
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/usr/games/stockfish")
+CLOUDFLARED_PATH = os.getenv("CLOUDFLARED_PATH", "./bin/cloudflared")
 MAX_GAMES = max(1, int((os.getenv("MAX_GAMES") or "1").strip()))
 ACCURACY_PROFILE = (os.getenv("ACCURACY_PROFILE") or "70-80").strip()
+LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
 
 
 def parse_float_env(name: str, default: float) -> float:
@@ -65,6 +69,652 @@ OPENING_BOOK: dict[tuple[str, ...], list[str]] = {
     ("d2d4", "g8f6"): ["c2c4", "c1f4", "g1f3"],
     ("d2d4", "g8f6", "c2c4"): ["e7e6", "g7g6"],
 }
+
+
+# ===================== CANLI SATRANÇ PANELİ (WEB SİMÜLASYONU) =====================
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Chess Bot • Canlı Panel</title>
+<style>
+  :root{
+    --bg:#161512;--card:#21201d;--border:#32302b;--text:#eae7df;--muted:#9e9b93;
+    --light:#eeeed2;--dark:#769656;--hl-light:#f6f669;--hl-dark:#baca2b;--accent:#81b64c;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  .app{max-width:540px;margin:0 auto;padding:10px 12px 24px;display:flex;flex-direction:column;gap:10px}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:9px 12px}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px}
+  .dot{width:9px;height:9px;border-radius:50%;background:#f59e0b;flex:none}
+  .dot.live{background:#7CFC00;box-shadow:0 0 8px #7CFC00}
+  .pills{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .pill{font-size:11px;padding:3px 7px;border-radius:6px;background:#2d2b27;color:var(--muted);border:1px solid var(--border)}
+  .pill.score{color:#eae7df;font-weight:600}
+  .status-bar{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px}
+  .status-text{font-weight:600;color:#d6e8b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .status-text.win{color:#86efac}
+  .status-text.loss{color:#fca5a5}
+  .status-text.draw{color:#fcd34d}
+  .move-meta{font-size:12px;color:var(--muted);flex:none}
+  .eval-wrap{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:7px 10px}
+  .eval-track{position:relative;flex:1;height:14px;background:#2f2f2f;border-radius:7px;overflow:hidden;border:1px solid #444}
+  .eval-fill{height:100%;width:50%;background:#f1f1f1;transition:width .35s ease}
+  .eval-num{font-size:12px;font-weight:700;min-width:44px;text-align:right;font-variant-numeric:tabular-nums}
+  .player-row{display:flex;align-items:center;justify-content:space-between;padding:4px 2px;font-size:13px;font-weight:600}
+  .player-name{display:flex;align-items:center;gap:7px}
+  .color-dot{width:11px;height:11px;border-radius:3px;border:1px solid #666;display:inline-block}
+  .color-dot.w{background:#fff}
+  .color-dot.b{background:#1b1b1b}
+  .clock{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;padding:4px 9px;border-radius:6px;background:#2a2824;border:1px solid var(--border);min-width:62px;text-align:center}
+  .clock.active{background:#384d23;border-color:var(--accent);color:#fff}
+  .board-wrap{width:100%;aspect-ratio:1/1;border-radius:8px;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.45);border:2px solid #2e2c28}
+  .board{width:100%;height:100%;display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);user-select:none}
+  .sq{position:relative;display:flex;align-items:center;justify-content:center}
+  .sq.light{background:var(--light)}
+  .sq.dark{background:var(--dark)}
+  .sq.last.light{background:var(--hl-light)}
+  .sq.last.dark{background:var(--hl-dark)}
+  .sq.check::after{content:"";position:absolute;inset:0;background:radial-gradient(circle,rgba(235,50,50,.85) 0%,rgba(235,50,50,.35) 55%,transparent 75%);pointer-events:none}
+  .coord-rank{position:absolute;top:2px;left:3px;font-size:10px;font-weight:700;opacity:.75;pointer-events:none}
+  .coord-file{position:absolute;bottom:1px;right:3px;font-size:10px;font-weight:700;opacity:.75;pointer-events:none}
+  .sq.light .coord-rank,.sq.light .coord-file{color:#769656}
+  .sq.dark .coord-rank,.sq.dark .coord-file{color:#eeeed2}
+  .piece-svg{width:88%;height:88%;z-index:2;filter:drop-shadow(0 1px 1.2px rgba(0,0,0,.35))}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+  .card-title{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between}
+  .moves{font-size:13px;line-height:1.65;max-height:110px;overflow-y:auto;word-spacing:3px}
+  .mnum{color:var(--muted);margin-right:2px}
+  .mply{display:inline-block;padding:0 4px;border-radius:4px}
+  .mply.latest{background:#3a4a24;color:#fff;font-weight:700}
+  .logs{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.45;color:#bcb9b0;max-height:140px;overflow-y:auto;white-space:pre-wrap}
+  a.game-link{color:#9fd367;text-decoration:none;font-size:11px}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand"><span id="dot" class="dot"></span><span id="siteName">Chess Bot</span></div>
+    <div class="pills">
+      <span id="scorePill" class="pill score">G:0 B:0 M:0</span>
+      <span id="gamePill" class="pill">Maç 0/0</span>
+      <span id="accPill" class="pill">%--</span>
+    </div>
+  </div>
+
+  <div class="status-bar">
+    <span id="statusText" class="status-text">Bağlanıyor...</span>
+    <span id="moveMeta" class="move-meta">--</span>
+  </div>
+
+  <div class="eval-wrap">
+    <div class="eval-track"><div id="evalFill" class="eval-fill"></div></div>
+    <div id="evalNum" class="eval-num">0.0</div>
+  </div>
+
+  <div class="player-row">
+    <div class="player-name"><span id="topDot" class="color-dot b"></span><span id="topName">Rakip</span></div>
+    <div id="topClock" class="clock">--:--</div>
+  </div>
+
+  <div class="board-wrap"><div id="board" class="board"></div></div>
+
+  <div class="player-row">
+    <div class="player-name"><span id="botDot" class="color-dot w"></span><span id="botName">Bot</span></div>
+    <div id="botClock" class="clock">--:--</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>Hamleler</span>
+      <a id="gameLink" class="game-link" href="#" target="_blank" style="display:none">Maçı aç ↗</a>
+    </div>
+    <div id="moves" class="moves">Henüz hamle yok.</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title"><span>Canlı Log</span><span id="turnInfo">--</span></div>
+    <div id="logs" class="logs"></div>
+  </div>
+</div>
+
+<script>
+const TOKEN = "__TOKEN__";
+const FILES = ["a","b","c","d","e","f","g","h"];
+
+function pieceSvg(ch) {
+  const isW = ch === ch.toUpperCase();
+  const type = ch.toLowerCase();
+  const fill = isW ? "#ffffff" : "#1f1f1f";
+  const stroke = isW ? "#1a1a1a" : "#111111";
+  const detail = isW ? "#1a1a1a" : "#dcdcdc";
+
+  const shapes = {
+    p: `<circle cx="22.5" cy="13.5" r="5" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>
+        <path d="M16 36 C16 27 19 23 19.5 19 L25.5 19 C26 23 29 27 29 36 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <rect x="12" y="35.5" width="21" height="4.5" rx="2" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`,
+    r: `<path d="M11 39 L34 39 L34 35.5 L11 35.5 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>
+        <path d="M14 35.5 L14 19 L31 19 L31 35.5 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>
+        <path d="M11 19 L11 10 L16 10 L16 13.5 L20 13.5 L20 10 L25 10 L25 13.5 L29 13.5 L29 10 L34 10 L34 19 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <line x1="14" y1="22.5" x2="31" y2="22.5" stroke="${detail}" stroke-width="1.2"/>
+        <line x1="14" y1="32" x2="31" y2="32" stroke="${detail}" stroke-width="1.2"/>`,
+    n: `<path d="M13 39 L33 39 L33 35.5 L13 35.5 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>
+        <path d="M15 35.5 C15.5 27 19.5 24 21 21.5 C18 22 14.5 23.5 12 22 C10.5 21 11 18.5 13 17 L18 12.5 C19 9.5 21 8.5 23 9 L24.5 11 C28.5 11.5 32.5 16 32.5 24 C32.5 29.5 31 33 30.5 35.5 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <circle cx="19" cy="15.5" r="1.4" fill="${detail}"/>`,
+    b: `<circle cx="22.5" cy="8.5" r="2.6" fill="${fill}" stroke="${stroke}" stroke-width="1.6"/>
+        <path d="M15 32 C15 22 17.5 14 22.5 11.5 C27.5 14 30 22 30 32 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M11 39 C15 36.5 30 36.5 34 39 L33 35.5 L12 35.5 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <rect x="14.5" y="31.5" width="16" height="4" rx="1.5" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>
+        <line x1="22.5" y1="16.5" x2="22.5" y2="23.5" stroke="${detail}" stroke-width="1.7" stroke-linecap="round"/>
+        <line x1="19" y1="20" x2="26" y2="20" stroke="${detail}" stroke-width="1.7" stroke-linecap="round"/>`,
+    q: `<circle cx="8" cy="14" r="2.3" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+        <circle cx="15" cy="10.5" r="2.3" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+        <circle cx="22.5" cy="9" r="2.3" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+        <circle cx="30" cy="10.5" r="2.3" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+        <circle cx="37" cy="14" r="2.3" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+        <path d="M12 34 L9 16.5 L16 24 L15.5 13 L22.5 23 L29.5 13 L29 24 L36 16.5 L33 34 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <rect x="11.5" y="34" width="22" height="5" rx="2" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`,
+    k: `<line x1="22.5" y1="6" x2="22.5" y2="14" stroke="${stroke}" stroke-width="2.4" stroke-linecap="round"/>
+        <line x1="18.5" y1="9.5" x2="26.5" y2="9.5" stroke="${stroke}" stroke-width="2.4" stroke-linecap="round"/>
+        <path d="M12.5 34 C9 25 10.5 16 17 16 C19.8 16 21.5 17.8 22.5 19.5 C23.5 17.8 25.2 16 28 16 C34.5 16 36 25 32.5 34 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round"/>
+        <line x1="22.5" y1="19.5" x2="22.5" y2="31" stroke="${detail}" stroke-width="1.3"/>
+        <rect x="11.5" y="34" width="22" height="5" rx="2" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`
+  };
+  return `<svg class="piece-svg" viewBox="0 0 45 45" xmlns="http://www.w3.org/2000/svg">${shapes[type] || ""}</svg>`;
+}
+
+function parseFenBoard(fen) {
+  const map = {};
+  if (!fen) return map;
+  const rows = fen.split(" ")[0].split("/");
+  for (let r = 0; r < 8; r++) {
+    let f = 0;
+    for (const ch of (rows[r] || "")) {
+      if (ch >= "1" && ch <= "8") {
+        f += parseInt(ch, 10);
+      } else {
+        const sq = FILES[f] + String(8 - r);
+        map[sq] = ch;
+        f++;
+      }
+    }
+  }
+  return map;
+}
+
+let lastRenderKey = "";
+
+function render(s) {
+  const dot = document.getElementById("dot");
+  dot.classList.add("live");
+  document.getElementById("siteName").textContent = s.site || "Chess Bot";
+  document.getElementById("scorePill").textContent = `G:${s.wins || 0} B:${s.draws || 0} M:${s.losses || 0}`;
+  document.getElementById("gamePill").textContent = `Maç ${s.game_idx}/${s.max_games}`;
+  document.getElementById("accPill").textContent = `%${s.accuracy_profile}`;
+
+  const statusEl = document.getElementById("statusText");
+  statusEl.textContent = s.status || "Hazır";
+  statusEl.className = "status-text" + (s.status_tone ? (" " + s.status_tone) : "");
+  document.getElementById("moveMeta").textContent = s.last_move_meta || "--";
+
+  const isBlack = s.orientation === "black";
+  document.getElementById("topDot").className = "color-dot " + (isBlack ? "w" : "b");
+  document.getElementById("botDot").className = "color-dot " + (isBlack ? "b" : "w");
+  document.getElementById("topName").textContent = isBlack ? "Rakip (Beyaz)" : "Rakip (Siyah)";
+  document.getElementById("botName").textContent = isBlack ? "Bot (Siyah)" : "Bot (Beyaz)";
+
+  const topClock = document.getElementById("topClock");
+  const botClock = document.getElementById("botClock");
+  topClock.textContent = s.opp_clock || "--:--";
+  botClock.textContent = s.my_clock || "--:--";
+  const myTurn = (isBlack && s.turn === "black") || (!isBlack && s.turn === "white");
+  botClock.classList.toggle("active", myTurn);
+  topClock.classList.toggle("active", !myTurn);
+  document.getElementById("turnInfo").textContent = myTurn ? "Sıra: Bot" : "Sıra: Rakip";
+
+  const pct = typeof s.eval_white_pct === "number" ? s.eval_white_pct : 50;
+  document.getElementById("evalFill").style.width = `${Math.max(4, Math.min(96, pct))}%`;
+  document.getElementById("evalNum").textContent = s.eval_text || "0.0";
+
+  const linkEl = document.getElementById("gameLink");
+  if (s.game_url && s.game_url.startsWith("http")) {
+    linkEl.href = s.game_url;
+    linkEl.style.display = "inline";
+  } else {
+    linkEl.style.display = "none";
+  }
+
+  const boardKey = `${s.fen}|${s.orientation}|${s.last_move}|${s.in_check_sq}`;
+  if (boardKey !== lastRenderKey) {
+    lastRenderKey = boardKey;
+    const pieces = parseFenBoard(s.fen);
+    const fromSq = (s.last_move || "").slice(0, 2);
+    const toSq = (s.last_move || "").slice(2, 4);
+    const boardEl = document.getElementById("board");
+    let html = "";
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        const fIdx = isBlack ? (7 - col) : col;
+        const rNum = isBlack ? (row + 1) : (8 - row);
+        const sq = FILES[fIdx] + String(rNum);
+        const isLight = (fIdx + rNum) % 2 === 1;
+        let cls = "sq " + (isLight ? "light" : "dark");
+        if (sq === fromSq || sq === toSq) cls += " last";
+        if (sq === s.in_check_sq) cls += " check";
+        const rankLabel = col === 0 ? `<span class="coord-rank">${rNum}</span>` : "";
+        const fileLabel = row === 7 ? `<span class="coord-file">${FILES[fIdx]}</span>` : "";
+        const pieceHtml = pieces[sq] ? pieceSvg(pieces[sq]) : "";
+        html += `<div class="${cls}">${rankLabel}${fileLabel}${pieceHtml}</div>`;
+      }
+    }
+    boardEl.innerHTML = html;
+  }
+
+  const moves = s.moves_san || [];
+  const movesEl = document.getElementById("moves");
+  if (!moves.length) {
+    movesEl.textContent = "Henüz hamle yok.";
+  } else {
+    let mHtml = "";
+    for (let i = 0; i < moves.length; i++) {
+      if (i % 2 === 0) mHtml += `<span class="mnum">${Math.floor(i/2) + 1}.</span>`;
+      const cls = i === moves.length - 1 ? "mply latest" : "mply";
+      mHtml += `<span class="${cls}">${moves[i]}</span> `;
+    }
+    movesEl.innerHTML = mHtml;
+    movesEl.scrollTop = movesEl.scrollHeight;
+  }
+
+  const logsEl = document.getElementById("logs");
+  logsEl.textContent = (s.logs || []).join("\n");
+  logsEl.scrollTop = logsEl.scrollHeight;
+}
+
+async function poll() {
+  try {
+    const res = await fetch("/state.json?k=" + encodeURIComponent(TOKEN) + "&t=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    render(data);
+    setTimeout(poll, 450);
+  } catch (e) {
+    document.getElementById("dot").classList.remove("live");
+    document.getElementById("statusText").textContent = "Bağlantı bekleniyor...";
+    setTimeout(poll, 1400);
+  }
+}
+poll();
+</script>
+</body>
+</html>
+"""
+
+
+class LiveDashboard:
+    """Botun durumunu bellekte tutar, yerel web sunucusu ve tünel üzerinden yayınlar."""
+
+    def __init__(self, port: int = 6080):
+        self.port = port
+        self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+        self.lock = threading.Lock()
+        self.server: ThreadingHTTPServer | None = None
+        self.tunnel_proc: subprocess.Popen | None = None
+        self.state = {
+            "site": SITE,
+            "status": "Başlatılıyor...",
+            "status_tone": "",
+            "game_idx": 0,
+            "max_games": MAX_GAMES,
+            "wins": 0,
+            "draws": 0,
+            "losses": 0,
+            "accuracy_profile": ACCURACY_PROFILE,
+            "game_url": "",
+            "fen": chess.STARTING_FEN,
+            "orientation": "white",
+            "turn": "white",
+            "last_move": "",
+            "in_check_sq": "",
+            "moves_san": [],
+            "eval_white_pct": 50.0,
+            "eval_text": "0.0",
+            "my_clock": "--:--",
+            "opp_clock": "--:--",
+            "last_move_meta": "--",
+            "logs": [],
+        }
+
+    def add_log(self, msg: str):
+        ts = time.strftime("%H:%M:%S")
+        with self.lock:
+            logs = self.state["logs"]
+            logs.append(f"[{ts}] {msg}")
+            if len(logs) > 30:
+                del logs[:-30]
+
+    def update(self, **kwargs):
+        with self.lock:
+            self.state.update(kwargs)
+
+    def record_outcome(self, outcome: str):
+        with self.lock:
+            if outcome == "Kazandın":
+                self.state["wins"] += 1
+            elif outcome == "Kaybettin":
+                self.state["losses"] += 1
+            elif outcome == "Berabere":
+                self.state["draws"] += 1
+
+    def update_board(self, board: chess.Board, orientation: str, eval_cp_white: int | None = None, mate_white: int | None = None):
+        tmp = chess.Board()
+        san_list = []
+        for m in board.move_stack:
+            san_list.append(tmp.san(m))
+            tmp.push(m)
+
+        last_move = board.peek().uci() if board.move_stack else ""
+        king_sq = board.king(board.turn)
+        check_sq = chess.square_name(king_sq) if (board.is_check() and king_sq is not None) else ""
+
+        updates = {
+            "fen": board.fen(),
+            "orientation": orientation,
+            "turn": "white" if board.turn == chess.WHITE else "black",
+            "last_move": last_move,
+            "in_check_sq": check_sq,
+            "moves_san": san_list,
+        }
+
+        if mate_white is not None:
+            sign = "+" if mate_white > 0 else "-"
+            updates["eval_text"] = f"{sign}M{abs(mate_white)}"
+            updates["eval_white_pct"] = 98.0 if mate_white > 0 else 2.0
+        elif eval_cp_white is not None:
+            updates["eval_text"] = f"{eval_cp_white / 100.0:+.1f}"
+            updates["eval_white_pct"] = 50.0 + 50.0 * math.tanh(eval_cp_white / 450.0)
+
+        self.update(**updates)
+
+    def _start_http_server(self):
+        dash = self
+        html_bytes = DASHBOARD_HTML.replace("__TOKEN__", self.token).encode("utf-8")
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _authorized(self, query) -> bool:
+                vals = query.get("k", [])
+                return len(vals) > 0 and vals[0] == dash.token
+
+            def _send(self, code: int, content_type: str, body: bytes):
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+
+                if parsed.path == "/health":
+                    self._send(200, "text/plain", b"ok")
+                    return
+
+                if not self._authorized(query):
+                    self._send(403, "text/plain", b"Forbidden")
+                    return
+
+                if parsed.path == "/state.json":
+                    with dash.lock:
+                        payload = json.dumps(dash.state, ensure_ascii=False).encode("utf-8")
+                    self._send(200, "application/json; charset=utf-8", payload)
+                    return
+
+                self._send(200, "text/html; charset=utf-8", html_bytes)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _verify_tunnel(self, url: str) -> bool:
+        for _ in range(6):
+            try:
+                req = urllib.request.Request(f"{url}/health", headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    if b"ok" in resp.read():
+                        return True
+            except Exception:
+                pass
+            time.sleep(1.5)
+        return False
+
+    def _try_tunnel_cmd(self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True) -> str:
+        try:
+            log_file = open(log_path, "w", encoding="utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception:
+            return ""
+
+        url = ""
+        for _ in range(wait_sec):
+            if proc.poll() is not None:
+                break
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    m = re.search(url_pattern, f.read())
+                if m:
+                    cand = m.group(0)
+                    if not verify or self._verify_tunnel(cand):
+                        url = cand
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+        if url:
+            self.tunnel_proc = proc
+            return url
+
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return ""
+
+    def start(self):
+        if not LIVE_VIEW:
+            return
+        try:
+            self._start_http_server()
+        except Exception as e:
+            print(f"[!] Canlı panel başlatılamadı: {e}", flush=True)
+            return
+
+        url = ""
+        if os.path.exists(CLOUDFLARED_PATH):
+            url = self._try_tunnel_cmd(
+                [CLOUDFLARED_PATH, "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{self.port}", "--no-autoupdate"],
+                "/tmp/cf_panel.log",
+                r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
+                wait_sec=16,
+                verify=True,
+            )
+
+        if not url:
+            print("[*] Cloudflare tüneli yanıt vermedi, localhost.run deneniyor...", flush=True)
+            url = self._try_tunnel_cmd(
+                [
+                    "ssh", "-T",
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "ServerAliveInterval=30",
+                    "-R", f"80:127.0.0.1:{self.port}",
+                    "nokey@localhost.run",
+                ],
+                "/tmp/lhr_panel.log",
+                r"https://[a-zA-Z0-9.-]+\.lhr\.life",
+                wait_sec=14,
+                verify=True,
+            )
+
+        if not url:
+            print("[*] localhost.run yanıt vermedi, Pinggy deneniyor...", flush=True)
+            url = self._try_tunnel_cmd(
+                [
+                    "ssh", "-T", "-p", "443",
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "ServerAliveInterval=30",
+                    "-R", f"0:127.0.0.1:{self.port}",
+                    "a.pinggy.io",
+                ],
+                "/tmp/pinggy_panel.log",
+                r"https://[a-zA-Z0-9.-]+\.pinggy\.link",
+                wait_sec=14,
+                verify=False,
+            )
+
+        if url:
+            print("================================================================", flush=True)
+            print(f"CANLI SATRANC PANELI: {url}/?k={self.token}", flush=True)
+            print("================================================================", flush=True)
+        else:
+            print("[!] Canlı panel linki oluşturulamadı, bot normal devam ediyor...", flush=True)
+
+    def stop(self):
+        if self.tunnel_proc is not None:
+            try:
+                self.tunnel_proc.terminate()
+            except Exception:
+                pass
+        if self.server is not None:
+            try:
+                self.server.shutdown()
+            except Exception:
+                pass
+
+
+DASHBOARD = LiveDashboard()
+
+
+def log(msg: str):
+    print(msg, flush=True)
+    DASHBOARD.add_log(msg)
+
+
+# ===================== OYUN SONU ANALİZİ (TERK / SÜRE / İPTAL / MAT) =====================
+
+def normalize_tr(text: str) -> str:
+    """Türkçe büyük/küçük İ-ı sorununu gidererek güvenli arama metni üretir."""
+    return (
+        (text or "")
+        .replace("İ", "i")
+        .replace("I", "i")
+        .replace("ı", "i")
+        .lower()
+    )
+
+
+def parse_game_over_details(
+    raw_info: dict, my_color: chess.Color | None, board: chess.Board | None = None
+) -> dict:
+    """
+    Arayüz metinlerinden (her dilde) ve tahta durumundan maç sonucunu ve sebebini çıkarır.
+    Dönüş: {"outcome": "Kazandın"|"Kaybettin"|"Berabere"|"İptal"|"Bitti", "reason": "...", "tone": "..."}
+    """
+    title = raw_info.get("title", "")
+    subtitle = raw_info.get("subtitle", "")
+    result = raw_info.get("result", "")
+    modal_text = raw_info.get("modalText", "")
+    combined = normalize_tr(" ".join([title, subtitle, result, modal_text]))
+
+    outcome = "Bitti"
+    winner_color: chess.Color | None = None
+
+    # 1) Sonuç (Kazandın / Kaybettin / Berabere / İptal)
+    if any(k in combined for k in ("abort", "iptal", "abgebrochen", "annul", "cancelad", "отменен")):
+        outcome = "İptal"
+    elif (
+        "½-½" in combined
+        or "1/2-1/2" in combined
+        or "0.5-0.5" in combined
+        or any(k in combined for k in ("draw", "beraber", "stalemate", "pat", "remis", "nulle", "tablas", "ничья"))
+    ):
+        outcome = "Berabere"
+    else:
+        if raw_info.get("botWinner"):
+            outcome = "Kazandın"
+        elif raw_info.get("topWinner"):
+            outcome = "Kaybettin"
+        elif "1-0" in combined:
+            winner_color = chess.WHITE
+        elif "0-1" in combined:
+            winner_color = chess.BLACK
+        elif any(k in combined for k in (
+            "white won", "white is victorious", "beyaz kazand", "blancs gagnent", "weiß gewinnt", "белые победили",
+            "black resigned", "siyah terk", "black time out", "siyahin suresi", "black abandoned", "siyah oyunu birakti"
+        )):
+            winner_color = chess.WHITE
+        elif any(k in combined for k in (
+            "black won", "black is victorious", "siyah kazand", "noirs gagnent", "schwarz gewinnt", "черные победили",
+            "white resigned", "beyaz terk", "white time out", "beyazin suresi", "white abandoned", "beyaz oyunu birakti"
+        )):
+            winner_color = chess.BLACK
+        elif any(k in combined for k in ("you won", "kazandiniz", "kazandin", "galibiyet")):
+            outcome = "Kazandın"
+        elif any(k in combined for k in ("you lost", "kaybettiniz", "kaybettin", "maglubiyet")):
+            outcome = "Kaybettin"
+
+        if winner_color is not None and my_color is not None:
+            outcome = "Kazandın" if winner_color == my_color else "Kaybettin"
+
+    # Tahta kesin bitiş gösteriyorsa eksik sonucu tamamla
+    if outcome == "Bitti" and board is not None and board.is_game_over():
+        if board.is_checkmate() and my_color is not None:
+            outcome = "Kazandın" if board.turn != my_color else "Kaybettin"
+        else:
+            outcome = "Berabere"
+
+    # 2) Bitiş sebebi
+    if outcome == "İptal":
+        reason = "Oyun iptal edildi"
+    elif any(k in combined for k in ("abandon", "left the game", "oyunu birakt", "ayrildi", "baglanti", "verlassen", "quitte", "desconect", "покинул")):
+        reason = "Rakip oyunu bıraktı / bağlantısı koptu" if outcome == "Kazandın" else "Bağlantı koptu / oyun bırakıldı"
+    elif any(k in combined for k in ("resign", "terk", "cekildi", "aufgegeben", "rendid", "сдал")):
+        reason = "Rakip terk etti" if outcome == "Kazandın" else ("Terk ettik" if outcome == "Kaybettin" else "Terk")
+    elif any(k in combined for k in ("timeout", "time out", "on time", "flagged", "sure", "zaman", "zeit", "temps", "tiempo", "время")):
+        reason = "Rakibin süresi bitti" if outcome == "Kazandın" else ("Süremiz bitti" if outcome == "Kaybettin" else "Süre bitti")
+    elif any(k in combined for k in ("checkmate", "sah mat", "schachmatt", "echec et mat", "jaque mate")) or (board is not None and board.is_checkmate()):
+        reason = "Şah mat"
+    elif any(k in combined for k in ("stalemate", "pat", "ahogado", "пат")) or (board is not None and board.is_stalemate()):
+        reason = "Pat"
+    elif any(k in combined for k in ("repetition", "tekrar", "wiederholung", "повторен")) or (board is not None and board.is_fivefold_repetition()):
+        reason = "Üç kez tekrar"
+    elif any(k in combined for k in ("insufficient", "yetersiz", "ungenugend", "insuffisant", "недостаточ")) or (board is not None and board.is_insufficient_material()):
+        reason = "Yetersiz taş"
+    elif any(k in combined for k in ("agreement", "anlasma", "50-move", "50 hamle")):
+        reason = "Anlaşmalı / kural beraberliği"
+    elif outcome == "Berabere":
+        reason = "Beraberlik"
+    else:
+        fallback_txt = (subtitle or title).strip()
+        reason = fallback_txt[:48] if fallback_txt else "Maç tamamlandı"
+
+    tone = "win" if outcome == "Kazandın" else ("loss" if outcome == "Kaybettin" else "draw")
+    return {"outcome": outcome, "reason": reason, "tone": tone}
 
 
 # ===================== İNSANSI FARE VE ZAMANLAMA =====================
@@ -159,62 +809,72 @@ def square_to_human_coords(square_name: str, board_box: dict, is_black: bool) ->
     return x, y
 
 
-def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[chess.Move, str]:
+def choose_human_move(
+    engine, board: chess.Board, form_factor: float
+) -> tuple[chess.Move, str, int | None, int | None]:
     legal_moves = list(board.legal_moves)
     if len(legal_moves) == 1:
-        return legal_moves[0], "forced"
+        return legal_moves[0], "forced", None, None
 
     cfg = ACCURACY_CONFIGS.get(ACCURACY_PROFILE)
     if not cfg:
-        return engine.play(board, chess.engine.Limit(time=0.45)).move, "normal"
+        info = engine.analyse(board, chess.engine.Limit(time=0.45))
+        pv = info.get("pv")
+        move = pv[0] if pv else engine.play(board, chess.engine.Limit(time=0.3)).move
+        score_obj = info.get("score")
+        w_cp = score_obj.white().score(mate_score=10000) if score_obj else None
+        w_mate = score_obj.white().mate() if score_obj else None
+        return move, "normal", w_cp, w_mate
 
     history_key = tuple(m.uci() for m in board.move_stack)
     if history_key in OPENING_BOOK and random.random() < cfg["book_prob"]:
         book_moves = [chess.Move.from_uci(u) for u in OPENING_BOOK[history_key]]
         valid_book = [m for m in book_moves if m in legal_moves]
         if valid_book:
-            return random.choice(valid_book), "book"
+            return random.choice(valid_book), "book", 0, None
 
     multipv = min(cfg["multipv"], len(legal_moves))
     infos = engine.analyse(board, chess.engine.Limit(depth=cfg["depth"]), multipv=multipv)
     if not isinstance(infos, list):
         infos = [infos]
 
-    candidates: list[tuple[chess.Move, int]] = []
+    candidates: list[tuple[chess.Move, int, int | None, int | None]] = []
     for info in infos:
         pv = info.get("pv")
         if not pv:
             continue
         score_obj = info.get("score")
-        cp = score_obj.pov(board.turn).score(mate_score=10000) if score_obj else 0
-        candidates.append((pv[0], cp))
+        cp_pov = score_obj.pov(board.turn).score(mate_score=10000) if score_obj else 0
+        w_cp = score_obj.white().score(mate_score=10000) if score_obj else None
+        w_mate = score_obj.white().mate() if score_obj else None
+        candidates.append((pv[0], cp_pov, w_cp, w_mate))
 
     if not candidates:
-        return engine.play(board, chess.engine.Limit(time=0.25)).move, "normal"
+        return engine.play(board, chess.engine.Limit(time=0.25)).move, "normal", None, None
 
     candidates.sort(key=lambda item: item[1], reverse=True)
-    best_move, best_cp = candidates[0]
+    best_move, best_cp, best_w_cp, best_w_mate = candidates[0]
 
     if best_cp >= 9998:
-        return best_move, "mate"
+        return best_move, "mate", best_w_cp, best_w_mate
 
     if board.move_stack:
         last_move = board.move_stack[-1]
-        for cand_move, cand_cp in candidates:
+        for cand_move, cand_cp, cand_w_cp, cand_w_mate in candidates:
             if cand_move.to_square == last_move.to_square and board.is_capture(cand_move):
                 if (best_cp - cand_cp) <= 45 and random.random() < 0.85:
-                    return cand_move, "recapture"
+                    return cand_move, "recapture", cand_w_cp, cand_w_mate
 
     eff_temp = max(12.0, cfg["temp"] * form_factor)
     eff_max_loss = int(cfg["max_cp_loss"] * form_factor)
 
-    filtered = [(m, cp) for m, cp in candidates if (best_cp - cp) <= eff_max_loss]
+    filtered = [c for c in candidates if (best_cp - c[1]) <= eff_max_loss]
     if not filtered:
         filtered = [candidates[0]]
 
-    weights = [math.exp(-max(0, best_cp - cp) / eff_temp) for _, cp in filtered]
-    chosen = random.choices(filtered, weights=weights, k=1)[0][0]
-    return chosen, "normal"
+    weights = [math.exp(-max(0, best_cp - c[1]) / eff_temp) for c in filtered]
+    chosen = random.choices(filtered, weights=weights, k=1)[0]
+    return chosen[0], "normal", chosen[2], chosen[3]
 
 
 def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None) -> float:
@@ -248,48 +908,10 @@ def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None
     return max(0.25, delay)
 
 
-# ===================== POP-UP VE ÜST BAR TEMİZLEYİCİ =====================
+# ===================== POP-UP VE YARDIMCI FONKSİYONLAR =====================
 
-def close_chrome_top_infobar(page, mouse: HumanMouse) -> bool:
-    """Chrome'un üstteki '--no-sandbox' uyarı çubuğunu tespit edip sağındaki '×' butonuna tıklar."""
-    if mss is None:
-        return False
-    try:
-        with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            w, h = mon["width"], mon["height"]
-            if w < 800 or h < 400:
-                return False
-            shot = sct.grab(mon)
-
-            def rgb_at(px: int, py: int) -> tuple[int, int, int]:
-                idx = (py * w + px) * 4
-                b, g, r = shot.bgra[idx], shot.bgra[idx + 1], shot.bgra[idx + 2]
-                return r, g, b
-
-            # Chrome'un sekme + adres çubuğu altında (y=75..105) açık renkli bilgi çubuğu var mı kontrol et
-            for check_y in (86, 92, 98):
-                r1, g1, b1 = rgb_at(int(w * 0.45), check_y)
-                r2, g2, b2 = rgb_at(int(w * 0.75), check_y)
-                is_light_bar_1 = (r1 > 215 and g1 > 205 and b1 > 150)
-                is_light_bar_2 = (r2 > 215 and g2 > 205 and b2 > 150)
-                if is_light_bar_1 and is_light_bar_2:
-                    close_x = float(w - 18)
-                    close_y = float(check_y)
-                    print("[*] Tarayıcı üst bilgi çubuğu algılandı, kapatılıyor...")
-                    mouse.click_at(close_x, close_y)
-                    time.sleep(0.3)
-                    return True
-    except Exception:
-        pass
-    return False
-
-
-def dismiss_popups_and_banners(page, mouse: HumanMouse, is_game_over_fn=None):
-    """Üst bar, çerez banner'ı ve site içi pop-up pencerelerini otomatik kapatır."""
-    close_chrome_top_infobar(page, mouse)
-
-    # Oyun sonu modalını yanlışlıkla kapatmamak için kontrol
+def dismiss_popups_and_banners(page, is_game_over_fn=None):
+    """Sayfa içi duyuru çubuğu, çerez banner'ı ve pop-up pencerelerini kapatır."""
     if is_game_over_fn is not None:
         try:
             if is_game_over_fn():
@@ -297,18 +919,15 @@ def dismiss_popups_and_banners(page, mouse: HumanMouse, is_game_over_fn=None):
         except Exception:
             pass
 
-    banner_and_popup_selectors = [
-        # Üst duyuru / hesap doğrulama / bildirim çubukları
+    selectors = [
         ".header-banner-close",
         "[data-cy='header-banner-close']",
         ".notification-banner button[aria-label='Close']",
         ".banner-component button[aria-label='Close']",
         ".cc-banner-close",
-        # Çerez ve gizlilik pencereleri
         "#onetrust-accept-btn-handler",
         "button[data-testid='cookie-policy-manage-dialog-accept-button']",
         ".cookie-banner button.cc-button-primary",
-        # Site içi promosyon / üyelik / bilgilendirme pop-up'ları
         ".modal-seo-close",
         "[data-cy='modal-close']",
         ".cc-modal-close",
@@ -318,18 +937,15 @@ def dismiss_popups_and_banners(page, mouse: HumanMouse, is_game_over_fn=None):
         ".cc-modal-component:not(.game-over-modal-content) button[aria-label='Kapat']",
     ]
 
-    for sel in banner_and_popup_selectors:
+    for sel in selectors:
         try:
             loc = page.locator(sel).first
             if loc.is_visible(timeout=120):
                 loc.click(timeout=1500)
-                print(f"[*] Pop-up / üst bar kapatıldı ({sel}).")
-                time.sleep(0.25)
+                time.sleep(0.2)
         except Exception:
             pass
 
-
-# ===================== YARDIMCI FONKSİYONLAR =====================
 
 def safe_evaluate(page, script: str, default=None):
     for _ in range(3):
@@ -357,14 +973,15 @@ def find_first_visible(page, selectors: list[str], timeout_ms: int = 15000):
     raise RuntimeError(f"Element bulunamadı: {selectors}")
 
 
-def parse_clock_text(text: str | None) -> float | None:
+def parse_clock_text(text: str | None) -> tuple[float | None, str]:
     if not text:
-        return None
+        return None, "--:--"
     cleaned = text.strip().replace("\n", "")
     m = re.search(r"(\d+):(\d+(?:\.\d+)?)", cleaned)
     if not m:
-        return None
-    return int(m.group(1)) * 60.0 + float(m.group(2))
+        return None, "--:--"
+    sec = int(m.group(1)) * 60.0 + float(m.group(2))
+    return sec, f"{m.group(1)}:{m.group(2)}"
 
 
 def board_to_piece_map(board: chess.Board) -> dict[int, str]:
@@ -441,9 +1058,9 @@ class BaseSiteAdapter:
             if cookies:
                 with open(self.session_file, "w", encoding="utf-8") as f:
                     json.dump(cookies, f)
-                print(f"[+] {self.site_name} oturumu kaydedildi ({len(cookies)} çerez).")
+                log(f"[+] {self.site_name} oturumu kaydedildi ({len(cookies)} çerez).")
         except Exception as e:
-            print(f"[!] Oturum kaydetme hatası: {e}")
+            log(f"[!] Oturum kaydetme hatası: {e}")
 
     def load_cached_cookies(self, env_cookies: str) -> bool:
         sources = []
@@ -468,14 +1085,14 @@ class BaseSiteAdapter:
                 self.context.clear_cookies()
                 if not apply_raw_cookies(self.context, raw, self.cookie_domain):
                     continue
-                print(f"[*] {self.site_name} - {src_name} doğrulanıyor...")
+                log(f"[*] {self.site_name} - {src_name} doğrulanıyor...")
                 if self.verify_cookie_session():
-                    print(f"[+] {self.site_name} - {src_name} ile doğrudan oturum açıldı!")
+                    log(f"[+] {self.site_name} - {src_name} ile doğrudan oturum açıldı!")
                     self.save_session()
                     return True
-                print(f"[!] {src_name} geçersiz veya süresi dolmuş.")
+                log(f"[!] {src_name} geçersiz veya süresi dolmuş.")
             except Exception as e:
-                print(f"[!] Çerez yükleme hatası: {e}")
+                log(f"[!] Çerez yükleme hatası: {e}")
 
         self.context.clear_cookies()
         return False
@@ -498,11 +1115,26 @@ class BaseSiteAdapter:
     def get_pieces(self) -> dict[int, str]:
         raise NotImplementedError
 
-    def get_clock_seconds(self) -> float | None:
+    def get_clocks(self) -> tuple[float | None, float | None, str, str]:
+        """Dönüş: (my_sec, opp_sec, my_str, opp_str)"""
+        return None, None, "--:--", "--:--"
+
+    def get_raw_game_over(self) -> dict:
+        raise NotImplementedError
+
+    def get_game_over_info(self, my_color: chess.Color | None = None, board: chess.Board | None = None) -> dict | None:
+        raw = self.get_raw_game_over()
+        if raw and raw.get("isOver"):
+            return parse_game_over_details(raw, my_color, board)
         return None
 
     def is_game_over(self) -> bool:
-        raise NotImplementedError
+        raw = self.get_raw_game_over()
+        return bool(raw and raw.get("isOver"))
+
+    def check_claim_victory(self):
+        """Rakip bağlantısı koptuğunda galibiyet talep butonu varsa tıklar (alt sınıflarda)."""
+        return
 
     def handle_promotion(self, promotion: str | None, is_black: bool, x2: float, y2: float):
         raise NotImplementedError
@@ -510,7 +1142,7 @@ class BaseSiteAdapter:
     def make_move(self, move: chess.Move, is_black: bool):
         board_box = self.get_board_box()
         if not board_box:
-            print("[!] Tahta koordinatları alınamadı.")
+            log("[!] Tahta koordinatları alınamadı.")
             return
 
         uci = move.uci()
@@ -534,7 +1166,7 @@ class BaseSiteAdapter:
         time.sleep(0.45)
 
         after = self.get_pieces()
-        if before and after == before:
+        if before and after == before and not self.is_game_over():
             if use_drag:
                 self.mouse.click_at(x1, y1)
                 time.sleep(random.uniform(0.1, 0.2))
@@ -636,7 +1268,7 @@ class ChessComAdapter(BaseSiteAdapter):
             else:
                 return False
 
-            print(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4)...")
+            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4)...")
             try:
                 self.mouse.click_at(cx, cy)
             except Exception:
@@ -654,7 +1286,7 @@ class ChessComAdapter(BaseSiteAdapter):
         for attempt in range(6):
             if not self.is_cf_interstitial():
                 return
-            print(f"[*] Tam sayfa Cloudflare bekleniyor ({attempt + 1}/6)...")
+            log(f"[*] Tam sayfa Cloudflare bekleniyor ({attempt + 1}/6)...")
             time.sleep(3)
             self.click_turnstile()
             time.sleep(3)
@@ -712,23 +1344,24 @@ class ChessComAdapter(BaseSiteAdapter):
             pass_inp.type(self.password, delay=random.randint(45, 95))
 
     def login(self):
+        DASHBOARD.update(status="Chess.com oturumu açılıyor...", status_tone="")
         if not self.env_cookies and (not self.username or not self.password):
             raise RuntimeError("CHESS_USERNAME/CHESS_PASSWORD veya CHESS_COOKIES eksik.")
         if self.load_cached_cookies(self.env_cookies):
-            dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+            dismiss_popups_and_banners(self.page, self.is_game_over)
             return
 
-        print("[*] Chess.com giriş sayfasına gidiliyor...")
+        log("[*] Chess.com giriş sayfasına gidiliyor...")
         self.page.goto("https://www.chess.com/login", wait_until="domcontentloaded", timeout=40000)
         time.sleep(3)
         self.pass_cf_if_needed()
-        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
         if self.wait_login(timeout_sec=3):
             self.save_session()
             return
 
         for attempt in range(1, 4):
-            print(f"[*] Chess.com giriş denemesi {attempt}/3...")
+            log(f"[*] Chess.com giriş denemesi {attempt}/3...")
             self.ensure_credentials()
             login_btn = find_first_visible(self.page, [
                 "#login", "button[type='submit']", "button[data-cy='login']", "form button[class*='primary']"
@@ -741,9 +1374,9 @@ class ChessComAdapter(BaseSiteAdapter):
             login_btn.click()
 
             if self.wait_login(timeout_sec=12):
-                print(f"[+] Chess.com girişi başarılı: {self.page.url}")
+                log(f"[+] Chess.com girişi başarılı: {self.page.url}")
                 self.save_session()
-                dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
                 return
             time.sleep(2)
 
@@ -792,7 +1425,7 @@ class ChessComAdapter(BaseSiteAdapter):
         while time.time() < deadline:
             green_box = self.find_green_sidebar_button_box()
             if green_box:
-                print(f"[*] Yeşil başlat butonu bulundu: '{green_box.get('text', '')}'")
+                log(f"[*] Yeşil başlat butonu bulundu: '{green_box.get('text', '')}'")
                 tx = green_box["x"] + green_box["width"] * random.uniform(0.32, 0.68)
                 ty = green_box["y"] + green_box["height"] * random.uniform(0.32, 0.68)
                 self.mouse.click_at(tx, ty)
@@ -804,7 +1437,7 @@ class ChessComAdapter(BaseSiteAdapter):
                     if loc.is_visible(timeout=200):
                         box = loc.bounding_box()
                         if box and box["width"] >= 100:
-                            print(f"[*] Başlat butonu seçiciyle bulundu: {sel}")
+                            log(f"[*] Başlat butonu seçiciyle bulundu: {sel}")
                             tx = box["x"] + box["width"] * random.uniform(0.32, 0.68)
                             ty = box["y"] + box["height"] * random.uniform(0.32, 0.68)
                             self.mouse.click_at(tx, ty)
@@ -830,7 +1463,7 @@ class ChessComAdapter(BaseSiteAdapter):
                     if btn.is_visible(timeout=500):
                         time.sleep(0.4)
                         btn.click(timeout=3000)
-                        print(f"[+] Açılır onay penceresi kabul edildi ({sel}).")
+                        log(f"[+] Açılır onay penceresi kabul edildi ({sel}).")
                         time.sleep(2)
                         return True
             except Exception:
@@ -863,14 +1496,15 @@ class ChessComAdapter(BaseSiteAdapter):
         return False
 
     def start_new_game(self, prev_game_url: str = "") -> str:
-        print("[*] Chess.com yeni maç başlatılıyor...")
+        DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--")
+        log("[*] Chess.com yeni maç başlatılıyor...")
         self.page.goto("https://www.chess.com/play/online", wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.5)
         self.pass_cf_if_needed()
-        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
 
         if not self.click_start_play_button(timeout_sec=8.0):
-            print("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
+            log("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
             try:
                 find_first_visible(self.page, ["[data-tab='newGame']", "a[href*='/play/online/new']"], timeout_ms=4000).click()
                 time.sleep(1.5)
@@ -887,15 +1521,15 @@ class ChessComAdapter(BaseSiteAdapter):
             time.sleep(1.5)
             self.click_start_play_button(timeout_sec=4.0)
 
-        print("[*] Rakip bekleniyor...")
+        log("[*] Rakip bekleniyor...")
         if not self.wait_game_start(prev_game_url, timeout_sec=60):
             self.page.screenshot(path="debug_after_play_click.png")
             raise RuntimeError(f"Eşleşme zaman aşımı: {self.page.url}")
 
         self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
         time.sleep(1.0)
-        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
-        print(f"[+] Maç başladı: {self.page.url}")
+        dismiss_popups_and_banners(self.page, self.is_game_over)
+        log(f"[+] Maç başladı: {self.page.url}")
         return self.page.url
 
     def detect_player_color(self) -> chess.Color:
@@ -945,28 +1579,81 @@ class ChessComAdapter(BaseSiteAdapter):
                     pm[chess.square(fi, ri)] = sym
         return pm
 
-    def get_clock_seconds(self) -> float | None:
-        txt = safe_evaluate(self.page, """
+    def get_clocks(self) -> tuple[float | None, float | None, str, str]:
+        res = safe_evaluate(self.page, """
         () => {
-            const el = document.querySelector('.clock-bottom .clock-time-monospace, .player-bottom .clock-component, .clock-bottom');
-            return el ? el.innerText : '';
+            const bot = document.querySelector('.clock-bottom .clock-time-monospace, .player-bottom .clock-component, .clock-bottom');
+            const top = document.querySelector('.clock-top .clock-time-monospace, .player-top .clock-component, .clock-top');
+            return [bot ? bot.innerText : '', top ? top.innerText : ''];
         }
-        """, default="")
-        return parse_clock_text(txt)
+        """, default=["", ""])
+        if not isinstance(res, list) or len(res) < 2:
+            return None, None, "--:--", "--:--"
+        my_sec, my_str = parse_clock_text(res[0])
+        opp_sec, opp_str = parse_clock_text(res[1])
+        return my_sec, opp_sec, my_str, opp_str
 
-    def is_game_over(self) -> bool:
-        for sel in [
-            ".game-over-modal-content",
-            ".game-over-header-component",
-            ".game-over-buttons-component",
-            "[data-cy='game-over-modal']"
-        ]:
-            try:
-                if self.page.locator(sel).first.is_visible(timeout=200):
-                    return True
-            except Exception:
-                pass
-        return False
+    def get_raw_game_over(self) -> dict:
+        res = safe_evaluate(self.page, """
+        () => {
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            let modalEl = null;
+            for (const s of [
+                '.game-over-modal-content',
+                '.game-over-header-component',
+                '[data-cy="game-over-modal"]',
+                '.board-modal-container .game-over-modal-content'
+            ]) {
+                const el = document.querySelector(s);
+                if (vis(el)) { modalEl = el; break; }
+            }
+
+            const titleEl = document.querySelector(
+                '.game-over-header-title, .header-title-component, .game-over-modal-content h3, .game-over-header-component h3'
+            );
+            const subEl = document.querySelector(
+                '.game-over-header-subtitle, .header-subtitle-component, .game-over-message-component, .game-over-modal-subtitle'
+            );
+            const resultEl = document.querySelector(
+                '.game-result-component, .result-row, .vertical-move-list .result, .move-list-wrapper .result'
+            );
+
+            const overBtns = document.querySelector(
+                '.game-over-buttons-component, .game-review-buttons-component, ' +
+                '[data-cy="game-over-rematch-button"], [data-cy="game-over-new-game-button"], .game-over-modal-buttons'
+            );
+            const liveActions = document.querySelector(
+                '.resign-button-component, [data-cy="resign-button"], .abort-button-component, [data-cy="abort-button"]'
+            );
+            const reviewBtn = document.querySelector(
+                'a[href*="/analysis/game/"], button[data-cy="game-review-button"], .game-review-button-component'
+            );
+
+            const title = titleEl ? (titleEl.innerText || '').trim() : '';
+            const subtitle = subEl ? (subEl.innerText || '').trim() : '';
+            const result = resultEl ? (resultEl.innerText || '').trim() : '';
+            const modalText = modalEl ? (modalEl.innerText || '').trim().slice(0, 400) : '';
+
+            const hasScore = /(1-0|0-1|½-½|1\\/2-1\\/2)/.test(result);
+            const isOver = !!(
+                modalEl ||
+                vis(overBtns) ||
+                hasScore ||
+                (vis(reviewBtn) && !vis(liveActions))
+            );
+
+            const botWinner = !!document.querySelector('.player-bottom .winner, .board-layout-bottom .winner');
+            const topWinner = !!document.querySelector('.player-top .winner, .board-layout-top .winner');
+
+            return { isOver, title, subtitle, result, modalText, botWinner, topWinner };
+        }
+        """, default={})
+        return res if isinstance(res, dict) else {}
 
     def handle_promotion(self, promotion: str | None, is_black: bool, x2: float, y2: float):
         if not promotion:
@@ -1005,16 +1692,17 @@ class LichessAdapter(BaseSiteAdapter):
         return self.is_logged_in_dom()
 
     def login(self):
+        DASHBOARD.update(status="Lichess oturumu açılıyor...", status_tone="")
         if not self.env_cookies and (not self.username or not self.password):
             raise RuntimeError("LICHESS_USERNAME/LICHESS_PASSWORD veya LICHESS_COOKIES eksik.")
         if self.load_cached_cookies(self.env_cookies):
-            dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+            dismiss_popups_and_banners(self.page, self.is_game_over)
             return
 
-        print("[*] Lichess.org giriş sayfasına gidiliyor...")
+        log("[*] Lichess.org giriş sayfasına gidiliyor...")
         self.page.goto("https://lichess.org/login", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
-        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
         if self.is_logged_in_dom():
             self.save_session()
             return
@@ -1035,9 +1723,9 @@ class LichessAdapter(BaseSiteAdapter):
         deadline = time.time() + 20
         while time.time() < deadline:
             if "/login" not in self.page.url and self.is_logged_in_dom():
-                print(f"[+] Lichess girişi başarılı: {self.page.url}")
+                log(f"[+] Lichess girişi başarılı: {self.page.url}")
                 self.save_session()
-                dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
                 return
             time.sleep(0.5)
 
@@ -1045,10 +1733,11 @@ class LichessAdapter(BaseSiteAdapter):
         raise RuntimeError("Lichess girişi tamamlanamadı.")
 
     def start_new_game(self, prev_game_url: str = "") -> str:
-        print(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
+        DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--")
+        log(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.0)
-        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
 
         pool_btn = find_first_visible(self.page, [
             f".lpools div[data-id='{TIME_CONTROL}']",
@@ -1057,7 +1746,7 @@ class LichessAdapter(BaseSiteAdapter):
         ], timeout_ms=12000)
         pool_btn.click()
 
-        print("[*] Rakip bekleniyor...")
+        log("[*] Rakip bekleniyor...")
         deadline = time.time() + 60
         while time.time() < deadline:
             cur = self.page.url
@@ -1065,8 +1754,8 @@ class LichessAdapter(BaseSiteAdapter):
                 try:
                     if self.page.locator("cg-board").first.is_visible(timeout=500):
                         time.sleep(1.0)
-                        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
-                        print(f"[+] Lichess maçı başladı: {cur}")
+                        dismiss_popups_and_banners(self.page, self.is_game_over)
+                        log(f"[+] Lichess maçı başladı: {cur}")
                         return cur
                 except Exception:
                     pass
@@ -1128,28 +1817,62 @@ class LichessAdapter(BaseSiteAdapter):
                 pm[chess.square(int(item["file"]), int(item["rank"]))] = sym
         return pm
 
-    def get_clock_seconds(self) -> float | None:
-        txt = safe_evaluate(self.page, """
+    def get_clocks(self) -> tuple[float | None, float | None, str, str]:
+        res = safe_evaluate(self.page, """
         () => {
-            const el = document.querySelector('.rclock-bottom .time');
-            return el ? el.innerText : '';
+            const bot = document.querySelector('.rclock-bottom .time');
+            const top = document.querySelector('.rclock-top .time');
+            return [bot ? bot.innerText : '', top ? top.innerText : ''];
         }
-        """, default="")
-        return parse_clock_text(txt)
+        """, default=["", ""])
+        if not isinstance(res, list) or len(res) < 2:
+            return None, None, "--:--", "--:--"
+        my_sec, my_str = parse_clock_text(res[0])
+        opp_sec, opp_str = parse_clock_text(res[1])
+        return my_sec, opp_sec, my_str, opp_str
 
-    def is_game_over(self) -> bool:
+    def check_claim_victory(self):
+        """Rakip bağlantısı koptuğunda Lichess 'Claim victory' butonunu çıkarırsa tıklar."""
         for sel in [
-            ".rcontrols .follow-up",
-            ".rcontrols .result-wrap",
-            ".rcontrols .rematch",
-            ".rcontrols a.new-opponent"
+            ".claim-win button:first-child",
+            ".rcontrols .claim-win button",
+            "button.claim-victory",
+            "button:has-text('Claim victory')",
+            "button:has-text('Galibiyet ilan et')",
         ]:
             try:
-                if self.page.locator(sel).first.is_visible(timeout=200):
-                    return True
+                loc = self.page.locator(sel).first
+                if loc.is_visible(timeout=120):
+                    log("[*] Rakibin bağlantısı koptu, galibiyet talep ediliyor...")
+                    loc.click(timeout=2000)
+                    time.sleep(0.8)
+                    return
             except Exception:
                 pass
-        return False
+
+    def get_raw_game_over(self) -> dict:
+        res = safe_evaluate(self.page, """
+        () => {
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const resWrap = document.querySelector('.rcontrols .result-wrap');
+            const statusEl = document.querySelector('.rcontrols .status, .rcontrols .result-wrap .status');
+            const resultEl = document.querySelector('.rcontrols .result-wrap .result');
+            const followUp = document.querySelector('.rcontrols .follow-up, .rcontrols .rematch, .rcontrols a.new-opponent');
+
+            const result = resultEl ? (resultEl.innerText || '').trim() : '';
+            const subtitle = statusEl ? (statusEl.innerText || '').trim() : '';
+            const modalText = resWrap ? (resWrap.innerText || '').trim().slice(0, 300) : subtitle;
+            const hasScore = /(1-0|0-1|½-½|1\\/2-1\\/2)/.test(result);
+
+            const isOver = !!(vis(resWrap) || vis(followUp) || hasScore);
+            return { isOver, title: result, subtitle, result, modalText, botWinner: false, topWinner: false };
+        }
+        """, default={})
+        return res if isinstance(res, dict) else {}
 
     def handle_promotion(self, promotion: str | None, is_black: bool, x2: float, y2: float):
         if not promotion:
@@ -1164,54 +1887,134 @@ class LichessAdapter(BaseSiteAdapter):
 
 # ===================== ANA OYUN DÖNGÜSÜ =====================
 
-def play_single_game(adapter: BaseSiteAdapter, engine):
+def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     my_color = adapter.detect_player_color()
     is_black = (my_color == chess.BLACK)
+    orientation = "black" if is_black else "white"
     form_factor = random.uniform(0.85, 1.15)
-    print(f"[*] Rengimiz: {'Siyah' if is_black else 'Beyaz'} | Maç form katsayısı: {form_factor:.2f}")
+    log(f"[*] Rengimiz: {'Siyah' if is_black else 'Beyaz'} | Form: {form_factor:.2f}")
 
     board = chess.Board()
     last_move_count = 0
     last_idle_check = time.time()
     last_popup_check = time.time()
+    last_clock_sync = 0.0
+    zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
+
+    DASHBOARD.update(
+        status="Maç devam ediyor",
+        status_tone="",
+        game_url=game_url,
+        eval_white_pct=50.0,
+        eval_text="0.0",
+    )
+    DASHBOARD.update_board(board, orientation)
+
+    def detect_any_game_over() -> dict | None:
+        # 1) Site arayüzünden kesin bitiş kontrolü (terk, süre, iptal, beraberlik, mat)
+        ui_info = adapter.get_game_over_info(my_color=my_color, board=board)
+        if ui_info:
+            return ui_info
+
+        # 2) Satranç kurallarına göre tahta bitişi (mat, pat, yetersiz taş vb.)
+        if board.is_game_over():
+            return parse_game_over_details({}, my_color, board)
+
+        # 3) Yedek süre kontrolü: saat 4 sn boyunca 0:00 kalırsa süre bitişi say
+        if len(board.move_stack) >= 2:
+            now_ts = time.time()
+            if zero_clock_since["opp"] is not None and (now_ts - zero_clock_since["opp"]) >= 4.0:
+                return {"outcome": "Kazandın", "reason": "Rakibin süresi bitti", "tone": "win"}
+            if zero_clock_since["me"] is not None and (now_ts - zero_clock_since["me"]) >= 4.0:
+                return {"outcome": "Kaybettin", "reason": "Süremiz bitti", "tone": "loss"}
+
+        return None
+
+    def update_clocks_and_zero_tracker() -> tuple[float | None, str, str]:
+        my_sec, opp_sec, my_str, opp_str = adapter.get_clocks()
+        now_ts = time.time()
+        if my_sec is not None and my_sec <= 0.01:
+            if zero_clock_since["me"] is None:
+                zero_clock_since["me"] = now_ts
+        else:
+            zero_clock_since["me"] = None
+
+        if opp_sec is not None and opp_sec <= 0.01:
+            if zero_clock_since["opp"] is None:
+                zero_clock_since["opp"] = now_ts
+        else:
+            zero_clock_since["opp"] = None
+
+        DASHBOARD.update(my_clock=my_str, opp_clock=opp_str)
+        return my_sec, my_str, opp_str
+
+    def finish_game(info: dict):
+        outcome = info["outcome"]
+        reason = info["reason"]
+        tone = info["tone"]
+        summary = f"{outcome} • {reason}"
+        DASHBOARD.record_outcome(outcome)
+        DASHBOARD.update(status=summary, status_tone=tone)
+        DASHBOARD.update_board(board, orientation)
+        log(f"[+] Maç sona erdi -> {summary}")
+        try:
+            adapter.page.screenshot(path=f"debug_gameover_{int(time.time())}.png")
+        except Exception:
+            pass
 
     while True:
-        if adapter.is_game_over() or board.is_game_over():
-            print("[+] Maç sona erdi.")
-            adapter.page.screenshot(path=f"debug_gameover_{int(time.time())}.png")
+        now = time.time()
+        if now - last_clock_sync >= 1.0:
+            last_clock_sync = now
+            update_clocks_and_zero_tracker()
+
+        over_info = detect_any_game_over()
+        if over_info:
+            finish_game(over_info)
             break
 
         dom_pieces = adapter.get_pieces()
         if sync_board_with_dom(dom_pieces, board):
             if len(board.move_stack) > last_move_count:
                 last_move_count = len(board.move_stack)
-                print(f"[*] Hamle algılandı ({last_move_count}): {board.peek().uci()}")
+                log(f"[*] Hamle algılandı ({last_move_count}): {board.peek().uci()}")
+                DASHBOARD.update_board(board, orientation)
 
         if board.turn == my_color and not board.is_game_over():
+            DASHBOARD.update(status="Bot düşünüyor...", status_tone="")
             t0 = time.time()
-            best_move, tag = choose_human_move(engine, board, form_factor)
-            remaining_clock = adapter.get_clock_seconds()
+            best_move, tag, eval_w_cp, mate_w = choose_human_move(engine, board, form_factor)
+            remaining_clock, _, _ = update_clocks_and_zero_tracker()
             target_delay = compute_think_time(board, tag, remaining_clock)
 
-            wait_left = target_delay - (time.time() - t0)
-            if wait_left > 0:
-                time.sleep(wait_left)
+            # Düşünürken rakip terk eder / süre biterse beklemeden anında yakala
+            aborted_mid_think = None
+            while (time.time() - t0) < target_delay:
+                aborted_mid_think = detect_any_game_over()
+                if aborted_mid_think:
+                    break
+                time.sleep(min(0.4, max(0.05, target_delay - (time.time() - t0))))
 
-            if adapter.is_game_over():
+            if aborted_mid_think:
+                finish_game(aborted_mid_think)
                 break
 
             clk_str = f"{remaining_clock:.0f}s" if remaining_clock is not None else "?"
-            print(f"    -> Hamle [{tag}] ({target_delay:.1f}s | saat:{clk_str}): {best_move.uci()}")
+            meta = f"{best_move.uci()} [{tag}] • {target_delay:.1f}s"
+            log(f"    -> Hamle [{tag}] ({target_delay:.1f}s | saat:{clk_str}): {best_move.uci()}")
+            DASHBOARD.update(status="Hamle oynanıyor...", status_tone="", last_move_meta=meta)
             adapter.make_move(best_move, is_black)
 
             time.sleep(0.45)
             if sync_board_with_dom(adapter.get_pieces(), board):
                 last_move_count = len(board.move_stack)
+            DASHBOARD.update_board(board, orientation, eval_cp_white=eval_w_cp, mate_white=mate_w)
+            DASHBOARD.update(status="Rakip bekleniyor...", status_tone="")
         else:
-            now = time.time()
+            adapter.check_claim_victory()
             if now - last_popup_check > 5.0:
                 last_popup_check = now
-                dismiss_popups_and_banners(adapter.page, adapter.mouse, adapter.is_game_over)
+                dismiss_popups_and_banners(adapter.page, adapter.is_game_over)
             if now - last_idle_check > random.uniform(4.0, 9.0):
                 last_idle_check = now
                 try:
@@ -1228,10 +2031,11 @@ def build_adapter(context, page, mouse: HumanMouse) -> BaseSiteAdapter:
 
 
 def main():
-    print(
+    log(
         f"[*] Site: {SITE} | Süre: {TIME_CONTROL} | Maç: {MAX_GAMES} | "
         f"Doğruluk: %{ACCURACY_PROFILE} | Düşünme: {MIN_THINK_SEC:.1f}s - {MAX_THINK_SEC:.1f}s"
     )
+    DASHBOARD.start()
 
     engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 
@@ -1250,6 +2054,7 @@ def main():
         page = context.pages[0] if context.pages else context.new_page()
         mouse = HumanMouse(page)
         adapter = build_adapter(context, page, mouse)
+        DASHBOARD.update(site=adapter.site_name)
         logged_in = False
 
         try:
@@ -1257,15 +2062,19 @@ def main():
             logged_in = True
             prev_url = ""
             for game_idx in range(1, MAX_GAMES + 1):
-                print(f"\n========== MAÇ {game_idx}/{MAX_GAMES} ==========")
+                DASHBOARD.update(game_idx=game_idx)
+                log(f"========== MAÇ {game_idx}/{MAX_GAMES} ==========")
                 prev_url = adapter.start_new_game(prev_game_url=prev_url)
-                play_single_game(adapter, engine)
+                play_single_game(adapter, engine, prev_url)
                 if game_idx < MAX_GAMES:
                     pause = random.uniform(6.0, 16.0)
-                    print(f"[*] Sonraki maç öncesi {pause:.1f}s bekleniyor...")
+                    DASHBOARD.update(status=f"Sonraki maç için bekleniyor ({pause:.0f}s)...", status_tone="")
+                    log(f"[*] Sonraki maç öncesi {pause:.1f}s bekleniyor...")
                     time.sleep(pause)
+            DASHBOARD.update(status="Tüm maçlar tamamlandı", status_tone="win")
         except Exception as exc:
-            print(f"[!] Hata oluştu: {exc}")
+            DASHBOARD.update(status=f"Hata: {exc}", status_tone="loss")
+            log(f"[!] Hata oluştu: {exc}")
             traceback.print_exc()
             try:
                 page.screenshot(path="debug_runtime_error.png")
@@ -1277,6 +2086,7 @@ def main():
                 adapter.save_session()
             engine.quit()
             context.close()
+            DASHBOARD.stop()
 
 
 if __name__ == "__main__":
