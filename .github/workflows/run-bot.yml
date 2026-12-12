@@ -158,9 +158,9 @@ jobs:
             chmod +x bin/stockfish
           fi
 
-          if ! command -v Xvfb >/dev/null 2>&1; then
+          if ! command -v Xvfb >/dev/null 2>&1 || ! command -v scrot >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y xvfb
+            sudo apt-get install -y xvfb scrot
           fi
 
           if ! command -v google-chrome >/dev/null 2>&1; then
@@ -213,35 +213,90 @@ jobs:
           cat <<'PYEOF' > /tmp/live_view.py
           import io
           import os
+          import subprocess
           import threading
           import time
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from urllib.parse import parse_qs, urlparse
-          import mss
-          from PIL import Image
 
           TOKEN = os.environ.get("VIEW_TOKEN", "")
           PORT = int(os.environ.get("VIEW_PORT", "6080"))
-          FPS_DELAY = 0.4
+          FPS_DELAY = 0.5
 
           latest_frame = b""
+          last_error = "Baslatiliyor"
           frame_lock = threading.Lock()
 
+          def capture_with_scrot() -> bytes:
+              tmp_path = "/tmp/live_cap.jpg"
+              subprocess.run(
+                  ["scrot", "-o", "-q", "65", tmp_path],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  timeout=4,
+              )
+              with open(tmp_path, "rb") as f:
+                  return f.read()
+
+          def capture_with_ffmpeg() -> bytes:
+              disp = os.environ.get("DISPLAY", ":99")
+              res = subprocess.run(
+                  [
+                      "ffmpeg", "-loglevel", "error",
+                      "-f", "x11grab", "-video_size", "1280x800", "-i", disp,
+                      "-vframes", "1", "-q:v", "8", "-f", "mjpeg", "pipe:1"
+                  ],
+                  check=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  timeout=4,
+              )
+              return res.stdout
+
           def capture_loop():
-              global latest_frame
-              with mss.mss() as sct:
-                  mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                  while True:
+              global latest_frame, last_error
+              use_mss = True
+              sct = None
+              Image = None
+              try:
+                  import mss
+                  from PIL import Image as PILImage
+                  sct = mss.mss()
+                  Image = PILImage
+              except Exception as e:
+                  use_mss = False
+                  last_error = f"mss init: {e}"
+
+              while True:
+                  data = b""
+                  if use_mss and sct is not None:
                       try:
+                          mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                           shot = sct.grab(mon)
                           img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                           buf = io.BytesIO()
                           img.save(buf, format="JPEG", quality=65)
-                          with frame_lock:
-                              latest_frame = buf.getvalue()
-                      except Exception:
-                          pass
-                      time.sleep(FPS_DELAY)
+                          data = buf.getvalue()
+                      except Exception as e:
+                          use_mss = False
+                          last_error = f"mss fallback: {e}"
+
+                  if not data:
+                      try:
+                          data = capture_with_scrot()
+                      except Exception as e1:
+                          try:
+                              data = capture_with_ffmpeg()
+                          except Exception as e2:
+                              last_error = f"scrot/ffmpeg: {e1} | {e2}"
+
+                  if data:
+                      with frame_lock:
+                          latest_frame = data
+                          last_error = ""
+
+                  time.sleep(FPS_DELAY)
 
           HTML_PAGE = """<!doctype html>
           <html>
@@ -252,13 +307,13 @@ jobs:
           <style>
             html,body{margin:0;padding:0;width:100%;height:100%;background:#111;overflow:hidden;font-family:sans-serif}
             #wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
-            #screen{max-width:100%;max-height:100%;object-fit:contain;background:#000}
-            #badge{position:fixed;top:8px;left:8px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,.65);color:#7CFC00;font-size:12px}
+            #screen{display:none;max-width:100%;max-height:100%;object-fit:contain;background:#000}
+            #badge{position:fixed;top:10px;left:10px;padding:5px 10px;border-radius:6px;background:rgba(0,0,0,.75);color:#7CFC00;font-size:13px;z-index:10}
           </style>
           </head>
           <body>
-            <div id="badge">Baglaniyor...</div>
-            <div id="wrap"><img id="screen" alt="Live screen"></div>
+            <div id="badge">Ekran bekleniyor...</div>
+            <div id="wrap"><img id="screen" alt=""></div>
             <script>
               const token = "__TOKEN__";
               const img = document.getElementById("screen");
@@ -266,27 +321,33 @@ jobs:
               let prevUrl = null;
               async function tick() {
                 const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 5000);
+                const timer = setTimeout(() => ctrl.abort(), 8000);
                 try {
                   const res = await fetch("/frame.jpg?k=" + encodeURIComponent(token) + "&t=" + Date.now(), {
                     cache: "no-store",
                     signal: ctrl.signal
                   });
                   clearTimeout(timer);
-                  if (!res.ok) throw new Error("HTTP " + res.status);
+                  if (!res.ok) {
+                    const msg = await res.text().catch(() => "");
+                    throw new Error("HTTP " + res.status + (msg ? " - " + msg : ""));
+                  }
                   const blob = await res.blob();
                   const url = URL.createObjectURL(blob);
+                  img.onload = () => {
+                    img.style.display = "block";
+                    if (prevUrl) URL.revokeObjectURL(prevUrl);
+                    prevUrl = url;
+                  };
                   img.src = url;
-                  if (prevUrl) URL.revokeObjectURL(prevUrl);
-                  prevUrl = url;
                   badge.textContent = "CANLI";
                   badge.style.color = "#7CFC00";
-                  setTimeout(tick, 350);
+                  setTimeout(tick, 600);
                 } catch (e) {
                   clearTimeout(timer);
-                  badge.textContent = "Yeniden baglaniyor...";
+                  badge.textContent = "Bekleniyor: " + (e.message || "baglanti");
                   badge.style.color = "#FFA500";
-                  setTimeout(tick, 1200);
+                  setTimeout(tick, 1500);
                 }
               }
               tick();
@@ -326,10 +387,15 @@ jobs:
                   if parsed.path == "/frame.jpg":
                       with frame_lock:
                           data = latest_frame
+                          err = last_error
                       if not data:
+                          msg = (err or "Kare hazirlaniyor").encode("utf-8", errors="ignore")
                           self.send_response(503)
+                          self.send_header("Content-Type", "text/plain; charset=utf-8")
+                          self.send_header("Content-Length", str(len(msg)))
                           self.send_header("Connection", "close")
                           self.end_headers()
+                          self.wfile.write(msg)
                           return
                       self.send_response(200)
                       self.send_header("Content-Type", "image/jpeg")
@@ -380,8 +446,8 @@ jobs:
 
             TUNNEL_URL=""
 
-            # 1. Yöntem: Cloudflare Quick Tunnel
-            ./bin/cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
+            # 1. Yöntem: Cloudflare Quick Tunnel (HTTP/2 ile)
+            ./bin/cloudflared tunnel --protocol http2 --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
             CF_PID=$!
             PIDS="$PIDS $CF_PID"
             for _ in $(seq 1 18); do
