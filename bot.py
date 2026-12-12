@@ -111,7 +111,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   .eval-fill{height:100%;width:50%;background:#f1f1f1;transition:width .35s ease}
   .eval-num{font-size:12px;font-weight:700;min-width:44px;text-align:right;font-variant-numeric:tabular-nums}
   .player-row{display:flex;align-items:center;justify-content:space-between;padding:4px 2px;font-size:13px;font-weight:600}
-  .player-name{display:flex;align-items:center;gap:7px}
+  .player-name{display:flex;align-items:center;gap:7px;min-width:0}
+  .rating-pill{font-size:11px;font-weight:700;padding:2px 6px;border-radius:5px;background:#2d2b27;color:#c9c5bc;border:1px solid var(--border);font-variant-numeric:tabular-nums;flex:none}
   .color-dot{width:11px;height:11px;border-radius:3px;border:1px solid #666;display:inline-block}
   .color-dot.w{background:#fff}
   .color-dot.b{background:#1b1b1b}
@@ -162,14 +163,14 @@ DASHBOARD_HTML = r"""<!doctype html>
   </div>
 
   <div class="player-row">
-    <div class="player-name"><span id="topDot" class="color-dot b"></span><span id="topName">Rakip</span></div>
+    <div class="player-name"><span id="topDot" class="color-dot b"></span><span id="topName">Rakip</span><span id="topRating" class="rating-pill" style="display:none"></span></div>
     <div id="topClock" class="clock">--:--</div>
   </div>
 
   <div class="board-wrap"><div id="board" class="board"></div></div>
 
   <div class="player-row">
-    <div class="player-name"><span id="botDot" class="color-dot w"></span><span id="botName">Bot</span></div>
+    <div class="player-name"><span id="botDot" class="color-dot w"></span><span id="botName">Bot</span><span id="botRating" class="rating-pill" style="display:none"></span></div>
     <div id="botClock" class="clock">--:--</div>
   </div>
 
@@ -269,8 +270,26 @@ function render(s) {
   const isBlack = s.orientation === "black";
   document.getElementById("topDot").className = "color-dot " + (isBlack ? "w" : "b");
   document.getElementById("botDot").className = "color-dot " + (isBlack ? "b" : "w");
-  document.getElementById("topName").textContent = isBlack ? "Rakip (Beyaz)" : "Rakip (Siyah)";
-  document.getElementById("botName").textContent = isBlack ? "Bot (Siyah)" : "Bot (Beyaz)";
+  const topDefault = isBlack ? "Rakip (Beyaz)" : "Rakip (Siyah)";
+  const botDefault = isBlack ? "Bot (Siyah)" : "Bot (Beyaz)";
+  document.getElementById("topName").textContent = s.opp_name ? s.opp_name : topDefault;
+  document.getElementById("botName").textContent = s.my_name ? s.my_name : botDefault;
+
+  const topRatingEl = document.getElementById("topRating");
+  if (s.opp_rating) {
+    topRatingEl.textContent = s.opp_rating;
+    topRatingEl.style.display = "inline-block";
+  } else {
+    topRatingEl.style.display = "none";
+  }
+
+  const botRatingEl = document.getElementById("botRating");
+  if (s.my_rating) {
+    botRatingEl.textContent = s.my_rating;
+    botRatingEl.style.display = "inline-block";
+  } else {
+    botRatingEl.style.display = "none";
+  }
 
   const topClock = document.getElementById("topClock");
   const botClock = document.getElementById("botClock");
@@ -306,7 +325,7 @@ function render(s) {
         const fIdx = isBlack ? (7 - col) : col;
         const rNum = isBlack ? (row + 1) : (8 - row);
         const sq = FILES[fIdx] + String(rNum);
-        const isLight = (fIdx + rNum) % 2 === 1;
+        const isLight = (fIdx + rNum) % 2 === 0;
         let cls = "sq " + (isLight ? "light" : "dark");
         if (sq === fromSq || sq === toSq) cls += " last";
         if (sq === s.in_check_sq) cls += " check";
@@ -396,6 +415,10 @@ class LiveDashboard:
             "moves_san": [],
             "eval_white_pct": 50.0,
             "eval_text": "0.0",
+            "my_name": "",
+            "my_rating": "",
+            "opp_name": "",
+            "opp_rating": "",
             "my_clock": "--:--",
             "opp_clock": "--:--",
             "last_move_meta": "--",
@@ -1456,6 +1479,9 @@ class BaseSiteAdapter:
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
         return None, None, "--:--", "--:--"
 
+    def get_players_info(self) -> dict[str, str]:
+        return {"my_name": "", "my_rating": "", "opp_name": "", "opp_rating": ""}
+
     def get_raw_game_over(self) -> dict:
         raise NotImplementedError
 
@@ -1744,7 +1770,7 @@ class ChessComAdapter(BaseSiteAdapter):
         return False
 
     def start_new_game(self, prev_game_url: str = "") -> str:
-        DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--")
+        DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log("[*] Chess.com yeni maç başlatılıyor...")
         self.page.goto("https://www.chess.com/play/online", wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.5)
@@ -1879,6 +1905,63 @@ class ChessComAdapter(BaseSiteAdapter):
         my_sec, my_str = parse_clock_text(res[0])
         opp_sec, opp_str = parse_clock_text(res[1])
         return my_sec, opp_sec, my_str, opp_str
+
+    def get_players_info(self) -> dict[str, str]:
+        res = safe_evaluate(self.page, """
+        () => {
+            const readPlayer = (roots) => {
+                let root = null;
+                for (const s of roots) {
+                    const el = document.querySelector(s);
+                    if (el) { root = el; break; }
+                }
+                if (!root) return { name: '', rating: '' };
+                let name = '';
+                for (const s of [
+                    '[data-test-element="user-tagline-username"]',
+                    '.user-username-component',
+                    '.user-tagline-username',
+                    'a.user-username-link'
+                ]) {
+                    const el = root.querySelector(s);
+                    if (el && (el.innerText || '').trim()) {
+                        name = el.innerText.trim();
+                        break;
+                    }
+                }
+                let rating = '';
+                for (const s of [
+                    '[data-test-element="user-tagline-rating"]',
+                    '.user-tagline-rating',
+                    '.cc-user-rating-white',
+                    '.user-rating'
+                ]) {
+                    const el = root.querySelector(s);
+                    if (el && (el.innerText || '').trim()) {
+                        const m = el.innerText.trim().match(/(\d{3,4}\??)/);
+                        if (m) { rating = m[1]; break; }
+                    }
+                }
+                return { name, rating };
+            };
+            const me = readPlayer(['#board-layout-player-bottom', '.board-layout-bottom', '.player-bottom']);
+            const opp = readPlayer(['#board-layout-player-top', '.board-layout-top', '.player-top']);
+            return {
+                my_name: me.name,
+                my_rating: me.rating,
+                opp_name: opp.name,
+                opp_rating: opp.rating
+            };
+        }
+        """, default=None)
+        if isinstance(res, dict):
+            return {
+                "my_name": str(res.get("my_name") or "").strip(),
+                "my_rating": str(res.get("my_rating") or "").strip(),
+                "opp_name": str(res.get("opp_name") or "").strip(),
+                "opp_rating": str(res.get("opp_rating") or "").strip(),
+            }
+        return {"my_name": "", "my_rating": "", "opp_name": "", "opp_rating": ""}
 
     def get_raw_game_over(self) -> dict:
         res = safe_evaluate(self.page, """
@@ -2075,7 +2158,7 @@ class LichessAdapter(BaseSiteAdapter):
         """, default=False))
 
     def start_new_game(self, prev_game_url: str = "") -> str:
-        DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--")
+        DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
@@ -2274,6 +2357,54 @@ class LichessAdapter(BaseSiteAdapter):
         opp_sec, opp_str = parse_clock_text(res[1])
         return my_sec, opp_sec, my_str, opp_str
 
+    def get_players_info(self) -> dict[str, str]:
+        res = safe_evaluate(self.page, """
+        () => {
+            const readUser = (sel) => {
+                const root = document.querySelector(sel);
+                if (!root) return { name: '', rating: '' };
+                let rating = '';
+                const rEl = root.querySelector('rating');
+                if (rEl && (rEl.innerText || rEl.textContent || '').trim()) {
+                    const m = (rEl.innerText || rEl.textContent).trim().match(/(\d{3,4}\??)/);
+                    if (m) rating = m[1];
+                }
+                let name = '';
+                const link = root.querySelector('.user-link, a[href*="/@/"]');
+                if (link) {
+                    const clone = link.cloneNode(true);
+                    clone.querySelectorAll('rating, .utitle, i').forEach(el => el.remove());
+                    name = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                }
+                if (!name) {
+                    const clone = root.cloneNode(true);
+                    clone.querySelectorAll('rating, .utitle, i, .rp, .diff').forEach(el => el.remove());
+                    name = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                }
+                if (rating && name.endsWith(rating)) {
+                    name = name.slice(0, -rating.length).trim();
+                }
+                return { name, rating };
+            };
+            const me = readUser('.round__app .ruser-bottom, .ruser-bottom');
+            const opp = readUser('.round__app .ruser-top, .ruser-top');
+            return {
+                my_name: me.name,
+                my_rating: me.rating,
+                opp_name: opp.name,
+                opp_rating: opp.rating
+            };
+        }
+        """, default=None)
+        if isinstance(res, dict):
+            return {
+                "my_name": str(res.get("my_name") or "").strip(),
+                "my_rating": str(res.get("my_rating") or "").strip(),
+                "opp_name": str(res.get("opp_name") or "").strip(),
+                "opp_rating": str(res.get("opp_rating") or "").strip(),
+            }
+        return {"my_name": "", "my_rating": "", "opp_name": "", "opp_rating": ""}
+
     def check_claim_victory(self):
         for sel in [
             ".claim-win button:first-child",
@@ -2341,16 +2472,19 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     last_idle_check = time.time()
     last_popup_check = time.time()
     last_clock_sync = 0.0
+    last_player_sync = 0.0
     desync_since: float | None = None
     consecutive_move_failures = 0
     zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
 
+    players_info = adapter.get_players_info()
     DASHBOARD.update(
         status="Maç devam ediyor",
         status_tone="",
         game_url=game_url,
         eval_white_pct=50.0,
         eval_text="0.0",
+        **players_info,
     )
     DASHBOARD.update_board(board, orientation)
 
@@ -2462,6 +2596,11 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         if now - last_clock_sync >= 1.0:
             last_clock_sync = now
             update_clocks_and_zero_tracker()
+        if now - last_player_sync >= 4.0:
+            last_player_sync = now
+            p_info = adapter.get_players_info()
+            if any(p_info.values()):
+                DASHBOARD.update(**p_info)
 
         over_info = detect_any_game_over()
         if over_info:
