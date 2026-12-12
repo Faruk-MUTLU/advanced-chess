@@ -408,12 +408,25 @@ class LiveDashboard:
             elif outcome == "Berabere":
                 self.state["draws"] += 1
 
-    def update_board(self, board: chess.Board, orientation: str, eval_cp_white: int | None = None, mate_white: int | None = None):
-        tmp = chess.Board()
-        san_list = []
-        for m in board.move_stack:
-            san_list.append(tmp.san(m))
-            tmp.push(m)
+    def update_board(
+        self,
+        board: chess.Board,
+        orientation: str,
+        eval_cp_white: int | None = None,
+        mate_white: int | None = None,
+        override_san_list: list[str] | None = None,
+    ):
+        if override_san_list is not None:
+            san_list = list(override_san_list)
+        else:
+            tmp = board.root()
+            san_list = []
+            for m in board.move_stack:
+                try:
+                    san_list.append(tmp.san(m))
+                    tmp.push(m)
+                except Exception:
+                    break
 
         last_move = board.peek().uci() if board.move_stack else ""
         king_sq = board.king(board.turn)
@@ -796,8 +809,8 @@ def square_to_human_coords(square_name: str, board_box: dict, is_black: bool) ->
     sq_w = board_box["width"] / 8.0
     sq_h = board_box["height"] / 8.0
 
-    ox = min(0.78, max(0.22, random.gauss(0.5, 0.13)))
-    oy = min(0.78, max(0.22, random.gauss(0.5, 0.13)))
+    ox = min(0.76, max(0.24, random.gauss(0.5, 0.11)))
+    oy = min(0.76, max(0.24, random.gauss(0.5, 0.11)))
 
     x = board_box["x"] + (col + ox) * sq_w
     y = board_box["y"] + (row + oy) * sq_h
@@ -821,12 +834,14 @@ def choose_human_move(
         w_mate = score_obj.white().mate() if score_obj else None
         return move, "normal", w_cp, w_mate
 
-    history_key = tuple(m.uci() for m in board.move_stack)
-    if history_key in OPENING_BOOK and random.random() < cfg["book_prob"]:
-        book_moves = [chess.Move.from_uci(u) for u in OPENING_BOOK[history_key]]
-        valid_book = [m for m in book_moves if m in legal_moves]
-        if valid_book:
-            return random.choice(valid_book), "book", 0, None
+    # Açılış kitabı yalnızca başlangıç pozisyonundan gelindiyse kullanılır
+    if board.root().fen().split(" ")[0] == chess.STARTING_BOARD_FEN:
+        history_key = tuple(m.uci() for m in board.move_stack)
+        if history_key in OPENING_BOOK and random.random() < cfg["book_prob"]:
+            book_moves = [chess.Move.from_uci(u) for u in OPENING_BOOK[history_key]]
+            valid_book = [m for m in book_moves if m in legal_moves]
+            if valid_book:
+                return random.choice(valid_book), "book", 0, None
 
     multipv = min(cfg["multipv"], len(legal_moves))
     infos = engine.analyse(board, chess.engine.Limit(depth=cfg["depth"]), multipv=multipv)
@@ -903,6 +918,79 @@ def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None
     return max(0.25, delay)
 
 
+# ===================== TAHTA SENKRONİZASYON VE KURTARMA =====================
+
+def board_to_piece_map(board: chess.Board) -> dict[int, str]:
+    return {sq: piece.symbol() for sq, piece in board.piece_map().items()}
+
+
+def build_board_from_san_list(san_moves: list[str]) -> chess.Board | None:
+    """Hamle listesini (SAN) başlangıçtan itibaren oynatarak kesin tahta durumunu oluşturur."""
+    b = chess.Board()
+    for raw in san_moves:
+        s = (raw or "").strip()
+        if not s:
+            continue
+        s = s.replace("0-0-0", "O-O-O").replace("0-0", "O-O")
+        s = re.sub(r"[!?†‡]+$", "", s)
+        try:
+            b.push_san(s)
+        except Exception:
+            return None
+    return b
+
+
+def sync_board_with_dom(dom_pieces: dict[int, str], board: chess.Board) -> bool:
+    if not dom_pieces:
+        return False
+    if dom_pieces == board_to_piece_map(board):
+        return True
+
+    for move in board.legal_moves:
+        board.push(move)
+        if board_to_piece_map(board) == dom_pieces:
+            return True
+        board.pop()
+
+    for m1 in list(board.legal_moves):
+        board.push(m1)
+        for m2 in board.legal_moves:
+            board.push(m2)
+            if board_to_piece_map(board) == dom_pieces:
+                return True
+            board.pop()
+        board.pop()
+
+    return False
+
+
+def rebuild_board_from_dom(dom_pieces: dict[int, str], turn: chess.Color) -> chess.Board | None:
+    """Senkronizasyon kaybolursa ekrandaki canlı taşlardan geçerli bir tahta yeniden kurar."""
+    if not dom_pieces:
+        return None
+    b = chess.Board(None)
+    for sq, sym in dom_pieces.items():
+        b.set_piece_at(sq, chess.Piece.from_symbol(sym))
+    b.turn = turn
+
+    castling = chess.BB_EMPTY
+    if b.piece_at(chess.E1) == chess.Piece(chess.KING, chess.WHITE):
+        if b.piece_at(chess.H1) == chess.Piece(chess.ROOK, chess.WHITE):
+            castling |= chess.BB_H1
+        if b.piece_at(chess.A1) == chess.Piece(chess.ROOK, chess.WHITE):
+            castling |= chess.BB_A1
+    if b.piece_at(chess.E8) == chess.Piece(chess.KING, chess.BLACK):
+        if b.piece_at(chess.H8) == chess.Piece(chess.ROOK, chess.BLACK):
+            castling |= chess.BB_H8
+        if b.piece_at(chess.A8) == chess.Piece(chess.ROOK, chess.BLACK):
+            castling |= chess.BB_A8
+    b.castling_rights = castling
+
+    if b.is_valid():
+        return b
+    return None
+
+
 # ===================== POP-UP VE YARDIMCI FONKSİYONLAR =====================
 
 def dismiss_popups_and_banners(page, is_game_over_fn=None):
@@ -976,34 +1064,6 @@ def parse_clock_text(text: str | None) -> tuple[float | None, str]:
         return None, "--:--"
     sec = int(m.group(1)) * 60.0 + float(m.group(2))
     return sec, f"{m.group(1)}:{m.group(2)}"
-
-
-def board_to_piece_map(board: chess.Board) -> dict[int, str]:
-    return {sq: piece.symbol() for sq, piece in board.piece_map().items()}
-
-
-def sync_board_with_dom(dom_pieces: dict[int, str], board: chess.Board) -> bool:
-    if not dom_pieces:
-        return False
-    if dom_pieces == board_to_piece_map(board):
-        return True
-
-    for move in board.legal_moves:
-        board.push(move)
-        if board_to_piece_map(board) == dom_pieces:
-            return True
-        board.pop()
-
-    for m1 in list(board.legal_moves):
-        board.push(m1)
-        for m2 in board.legal_moves:
-            board.push(m2)
-            if board_to_piece_map(board) == dom_pieces:
-                return True
-            board.pop()
-        board.pop()
-
-    return False
 
 
 def apply_raw_cookies(context, raw_cookies: list, default_domain: str) -> bool:
@@ -1269,8 +1329,18 @@ class BaseSiteAdapter:
     def get_board_box(self) -> dict | None:
         raise NotImplementedError
 
-    def get_pieces(self) -> dict[int, str]:
+    def get_pieces_with_status(self) -> tuple[dict[int, str], bool]:
+        """Dönüş: (piece_map, is_animating)"""
         raise NotImplementedError
+
+    def get_pieces(self) -> dict[int, str]:
+        return self.get_pieces_with_status()[0]
+
+    def get_move_list_san(self) -> list[str]:
+        return []
+
+    def get_turn_from_dom(self, my_color: chess.Color) -> chess.Color | None:
+        return None
 
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
         return None, None, "--:--", "--:--"
@@ -1294,11 +1364,11 @@ class BaseSiteAdapter:
     def handle_promotion(self, promotion: str | None, is_black: bool, x2: float, y2: float):
         raise NotImplementedError
 
-    def make_move(self, move: chess.Move, is_black: bool):
+    def make_move(self, move: chess.Move, is_black: bool) -> bool:
         board_box = self.get_board_box()
         if not board_box:
             log("[!] Tahta koordinatları alınamadı.")
-            return
+            return False
 
         uci = move.uci()
         from_sq, to_sq = uci[:2], uci[2:4]
@@ -1309,27 +1379,42 @@ class BaseSiteAdapter:
 
         before = self.get_pieces()
 
-        use_drag = random.random() < 0.30
+        use_drag = random.random() < 0.25
         if use_drag:
             self.mouse.drag_to(x1, y1, x2, y2)
         else:
             self.mouse.click_at(x1, y1)
-            time.sleep(random.uniform(0.09, 0.24))
+            time.sleep(random.uniform(0.08, 0.20))
             self.mouse.click_at(x2, y2)
 
         self.handle_promotion(promotion, is_black, x2, y2)
-        time.sleep(0.45)
 
-        after = self.get_pieces()
-        if before and after == before and not self.is_game_over():
-            if use_drag:
-                self.mouse.click_at(x1, y1)
-                time.sleep(random.uniform(0.1, 0.2))
-                self.mouse.click_at(x2, y2)
-            else:
-                self.mouse.drag_to(x1, y1, x2, y2)
-            self.handle_promotion(promotion, is_black, x2, y2)
-            time.sleep(0.4)
+        # Animasyon/ağ gecikmesi için kısa süre bekle ve değişiklik oldu mu kontrol et
+        for _ in range(4):
+            time.sleep(0.18)
+            after, anim = self.get_pieces_with_status()
+            if anim or (before and after and after != before):
+                return True
+
+        if self.is_game_over():
+            return True
+
+        # İlk yöntem algılanmadıysa alternatif yöntemle 1 kez tekrar dene
+        if use_drag:
+            self.mouse.click_at(x1, y1)
+            time.sleep(random.uniform(0.09, 0.18))
+            self.mouse.click_at(x2, y2)
+        else:
+            self.mouse.drag_to(x1, y1, x2, y2)
+        self.handle_promotion(promotion, is_black, x2, y2)
+
+        for _ in range(4):
+            time.sleep(0.18)
+            after, anim = self.get_pieces_with_status()
+            if anim or (before and after and after != before):
+                return True
+
+        return False
 
 
 class ChessComAdapter(BaseSiteAdapter):
@@ -1607,19 +1692,21 @@ class ChessComAdapter(BaseSiteAdapter):
     def get_board_box(self) -> dict | None:
         return self.page.locator("wc-chess-board, chess-board").first.bounding_box()
 
-    def get_pieces(self) -> dict[int, str]:
+    def get_pieces_with_status(self) -> tuple[dict[int, str], bool]:
         raw = safe_evaluate(self.page, """
         () => {
             const b = document.querySelector('wc-chess-board, chess-board');
-            if (!b) return [];
+            if (!b) return { pieces: [], animating: false };
             const root = b.shadowRoot || b;
-            return Array.from(root.querySelectorAll('.piece')).map(el => el.className);
+            const els = Array.from(root.querySelectorAll('.piece'));
+            const anim = els.some(el => el.classList.contains('dragging'));
+            return { pieces: els.map(el => el.className), animating: anim };
         }
-        """, default=[])
+        """, default={"pieces": [], "animating": False})
         pm: dict[int, str] = {}
-        if not isinstance(raw, list):
-            return pm
-        for cls_str in raw:
+        if not isinstance(raw, dict):
+            return pm, False
+        for cls_str in raw.get("pieces", []):
             piece_code, sq_code = None, None
             for p in str(cls_str).split():
                 if len(p) == 2 and p[0] in ("w", "b") and p[1] in ("p", "n", "b", "r", "q", "k"):
@@ -1631,7 +1718,44 @@ class ChessComAdapter(BaseSiteAdapter):
                 if 0 <= fi <= 7 and 0 <= ri <= 7:
                     sym = piece_code[1].upper() if piece_code[0] == "w" else piece_code[1].lower()
                     pm[chess.square(fi, ri)] = sym
-        return pm
+        return pm, bool(raw.get("animating", False))
+
+    def get_turn_from_dom(self, my_color: chess.Color) -> chess.Color | None:
+        res = safe_evaluate(self.page, """
+        () => {
+            if (document.querySelector('.clock-bottom.clock-player-turn, .player-bottom .clock-player-turn')) return 'me';
+            if (document.querySelector('.clock-top.clock-player-turn, .player-top .clock-player-turn')) return 'opp';
+
+            const b = document.querySelector('wc-chess-board, chess-board');
+            if (!b) return null;
+            const root = b.shadowRoot || b;
+            const hlSquares = new Set();
+            for (const h of root.querySelectorAll('.highlight')) {
+                for (const p of (h.className || '').split(' ')) {
+                    if (p.startsWith('square-') && p.length === 9) hlSquares.add(p);
+                }
+            }
+            if (hlSquares.size === 0) return 'white';
+            for (const el of root.querySelectorAll('.piece')) {
+                const parts = (el.className || '').split(' ');
+                const sq = parts.find(p => hlSquares.has(p));
+                if (sq) {
+                    const pc = parts.find(p => p.length === 2 && (p[0] === 'w' || p[0] === 'b'));
+                    if (pc) return pc[0] === 'w' ? 'black' : 'white';
+                }
+            }
+            return null;
+        }
+        """, default=None)
+        if res == "me":
+            return my_color
+        if res == "opp":
+            return not my_color
+        if res == "white":
+            return chess.WHITE
+        if res == "black":
+            return chess.BLACK
+        return None
 
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
         res = safe_evaluate(self.page, """
@@ -1736,7 +1860,6 @@ class LichessAdapter(BaseSiteAdapter):
         self.env_cookies = (os.getenv("LICHESS_COOKIES") or "").strip()
 
     def is_logged_in_dom(self) -> bool:
-        """Yalnızca SIGN IN butonu yokken ve #user_tag görünürken oturum açık kabul eder."""
         return bool(safe_evaluate(self.page, """
         () => {
             const url = window.location.href.toLowerCase();
@@ -1822,17 +1945,19 @@ class LichessAdapter(BaseSiteAdapter):
             time.sleep(2.0)
 
         self.page.screenshot(path="debug_login_error.png")
-        raise RuntimeError("Lichess girişi tamamlanamadı (LICHESS_USERNAME / LICHESS_PASSWORD kontrol edin).")
+        raise RuntimeError("Lichess girişi tamamlanamadı (LICHESS_COOKIES eklemeniz önerilir).")
 
     def is_in_active_round_dom(self) -> bool:
-        """Lichess'te aktif bir maç sayfasında olup olmadığını URL'den bağımsız DOM ile doğrular."""
         return bool(safe_evaluate(self.page, """
         () => {
             const path = (window.location.pathname || '/').replace(/^\\/+|\\/+$/g, '');
             if (!path || path === 'login' || path === 'signup' || path.startsWith('lobby')) {
                 return false;
             }
-            const board = document.querySelector('.round__app cg-board, .main-board cg-board, cg-board');
+            const board =
+                document.querySelector('.round__app cg-board') ||
+                document.querySelector('.main-board cg-board') ||
+                document.querySelector('cg-board');
             if (!board) return false;
             const r = board.getBoundingClientRect();
             if (r.width < 150 || r.height < 150) return false;
@@ -1874,12 +1999,19 @@ class LichessAdapter(BaseSiteAdapter):
     def detect_player_color(self) -> chess.Color:
         is_black = safe_evaluate(self.page, """
         () => {
-            const wrap = document.querySelector('.round__app .cg-wrap, .main-board .cg-wrap, .cg-wrap');
+            const pick = (...sels) => {
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el) return el;
+                }
+                return null;
+            };
+            const wrap = pick('.round__app .cg-wrap', '.main-board .cg-wrap', '.cg-wrap');
             if (wrap) {
                 if (wrap.classList.contains('orientation-black')) return true;
                 if (wrap.classList.contains('orientation-white')) return false;
             }
-            const ranks = document.querySelector('coords.ranks');
+            const ranks = pick('.round__app coords.ranks', 'coords.ranks');
             if (ranks && ranks.classList.contains('black')) return true;
             return false;
         }
@@ -1887,22 +2019,59 @@ class LichessAdapter(BaseSiteAdapter):
         return chess.BLACK if is_black else chess.WHITE
 
     def get_board_box(self) -> dict | None:
-        return self.page.locator(".round__app cg-board, .main-board cg-board, cg-board").first.bounding_box()
+        for sel in (".round__app cg-board", ".main-board cg-board", "cg-board"):
+            try:
+                loc = self.page.locator(sel).first
+                if loc.is_visible(timeout=200):
+                    box = loc.bounding_box()
+                    if box and box["width"] >= 150 and box["height"] >= 150:
+                        return box
+            except Exception:
+                pass
+        return None
 
-    def get_pieces(self) -> dict[int, str]:
+    def get_move_list_san(self) -> list[str]:
+        res = safe_evaluate(self.page, """
+        () => {
+            const box = document.querySelector('.round__app rm6 l4x') ||
+                        document.querySelector('rm6 l4x') ||
+                        document.querySelector('l4x');
+            if (!box) return [];
+            return Array.from(box.querySelectorAll('kwdb'))
+                .map(el => (el.innerText || el.textContent || '').trim())
+                .filter(Boolean);
+        }
+        """, default=[])
+        return res if isinstance(res, list) else []
+
+    def get_pieces_with_status(self) -> tuple[dict[int, str], bool]:
         raw = safe_evaluate(self.page, """
         () => {
-            const wrap = document.querySelector('.round__app .cg-wrap, .main-board .cg-wrap, .cg-wrap');
-            const board = document.querySelector('.round__app cg-board, .main-board cg-board, cg-board');
-            if (!wrap || !board) return [];
+            const pick = (...sels) => {
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el) return el;
+                }
+                return null;
+            };
+            const wrap = pick('.round__app .cg-wrap', '.main-board .cg-wrap', '.cg-wrap');
+            const board = pick('.round__app cg-board', '.main-board cg-board', 'cg-board');
+            if (!wrap || !board) return { pieces: [], animating: false };
             const isBlack = wrap.classList.contains('orientation-black');
             const rect = board.getBoundingClientRect();
-            if (!rect.width || !rect.height) return [];
+            if (!rect.width || !rect.height) return { pieces: [], animating: false };
             const sqW = rect.width / 8.0;
             const sqH = rect.height / 8.0;
             const out = [];
+            let animating = false;
             for (const p of board.querySelectorAll('piece')) {
                 if (p.classList.contains('ghost') || p.classList.contains('fading')) continue;
+                if (p.classList.contains('anim') || p.classList.contains('dragging')) {
+                    animating = true;
+                    continue;
+                }
+                const st = getComputedStyle(p);
+                if (st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.5) continue;
                 const r = p.getBoundingClientRect();
                 if (!r.width || !r.height) continue;
                 const col = Math.floor((r.left + r.width / 2.0 - rect.left) / sqW);
@@ -1914,21 +2083,73 @@ class LichessAdapter(BaseSiteAdapter):
                     rank: isBlack ? row : (7 - row)
                 });
             }
-            return out;
+            return { pieces: out, animating };
         }
-        """, default=[])
+        """, default={"pieces": [], "animating": False})
 
         pm: dict[int, str] = {}
-        if not isinstance(raw, list):
-            return pm
-        for item in raw:
+        if not isinstance(raw, dict):
+            return pm, False
+        for item in raw.get("pieces", []):
             tokens = str(item.get("cls", "")).split()
             color = "w" if "white" in tokens else ("b" if "black" in tokens else None)
             role = next((self.ROLE_MAP[t] for t in tokens if t in self.ROLE_MAP), None)
             if color and role:
                 sym = role.upper() if color == "w" else role
                 pm[chess.square(int(item["file"]), int(item["rank"]))] = sym
-        return pm
+        return pm, bool(raw.get("animating", False))
+
+    def get_turn_from_dom(self, my_color: chess.Color) -> chess.Color | None:
+        res = safe_evaluate(self.page, """
+        () => {
+            const botClock = document.querySelector('.rclock-bottom');
+            const topClock = document.querySelector('.rclock-top');
+            if (botClock && botClock.classList.contains('running')) return 'me';
+            if (topClock && topClock.classList.contains('running')) return 'opp';
+
+            const board =
+                document.querySelector('.round__app cg-board') ||
+                document.querySelector('.main-board cg-board') ||
+                document.querySelector('cg-board');
+            if (!board) return null;
+            const rect = board.getBoundingClientRect();
+            if (!rect.width || !rect.height) return null;
+            const sqW = rect.width / 8.0;
+            const sqH = rect.height / 8.0;
+
+            const lastSqs = Array.from(board.querySelectorAll('square.last-move')).map(s => {
+                const r = s.getBoundingClientRect();
+                return [
+                    Math.floor((r.left + r.width / 2.0 - rect.left) / sqW),
+                    Math.floor((r.top + r.height / 2.0 - rect.top) / sqH)
+                ];
+            });
+            if (lastSqs.length === 0) return 'white';
+
+            for (const p of board.querySelectorAll('piece')) {
+                if (p.classList.contains('ghost') || p.classList.contains('fading') || p.classList.contains('anim')) continue;
+                const r = p.getBoundingClientRect();
+                const c = Math.floor((r.left + r.width / 2.0 - rect.left) / sqW);
+                const rw = Math.floor((r.top + r.height / 2.0 - rect.top) / sqH);
+                for (const [lc, lr] of lastSqs) {
+                    if (c === lc && rw === lr) {
+                        if (p.classList.contains('white')) return 'black';
+                        if (p.classList.contains('black')) return 'white';
+                    }
+                }
+            }
+            return null;
+        }
+        """, default=None)
+        if res == "me":
+            return my_color
+        if res == "opp":
+            return not my_color
+        if res == "white":
+            return chess.WHITE
+        if res == "black":
+            return chess.BLACK
+        return None
 
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
         res = safe_evaluate(self.page, """
@@ -2007,10 +2228,12 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     log(f"[*] Rengimiz: {'Siyah' if is_black else 'Beyaz'} | Form: {form_factor:.2f}")
 
     board = chess.Board()
-    last_move_count = 0
+    last_fen_logged = board.fen()
     last_idle_check = time.time()
     last_popup_check = time.time()
     last_clock_sync = 0.0
+    desync_since: float | None = None
+    consecutive_move_failures = 0
     zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
 
     DASHBOARD.update(
@@ -2021,6 +2244,69 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         eval_text="0.0",
     )
     DASHBOARD.update_board(board, orientation)
+
+    def sync_live_state() -> tuple[bool, dict[int, str]]:
+        """
+        Tahtayı 3 katmanlı olarak canlı DOM ile senkronize eder:
+        1) Kesin hamle listesi (Lichess l4x kwdb)
+        2) 1-2 yarım hamle taş farkı
+        3) 1.2 sn aşımında doğrudan DOM taşlarından yeniden kurulum
+        """
+        nonlocal board, desync_since, last_fen_logged
+
+        dom_pieces, is_animating = adapter.get_pieces_with_status()
+        if is_animating or not dom_pieces:
+            return False, dom_pieces
+
+        san_moves = adapter.get_move_list_san()
+
+        # Katman 1: Site hamle listesinden kesin senkronizasyon
+        if san_moves:
+            rebuilt_from_san = build_board_from_san_list(san_moves)
+            if rebuilt_from_san is not None and board_to_piece_map(rebuilt_from_san) == dom_pieces:
+                board = rebuilt_from_san
+                desync_since = None
+                if board.fen() != last_fen_logged:
+                    last_fen_logged = board.fen()
+                    if board.move_stack:
+                        log(f"[*] Hamle algılandı ({len(board.move_stack)}): {board.peek().uci()}")
+                    DASHBOARD.update_board(board, orientation, override_san_list=san_moves)
+                return True, dom_pieces
+
+        # Katman 2: Mevcut tahta üzerinden 1 veya 2 yarım hamle eşleştirmesi
+        if sync_board_with_dom(dom_pieces, board):
+            desync_since = None
+            if board.fen() != last_fen_logged:
+                last_fen_logged = board.fen()
+                if board.move_stack:
+                    log(f"[*] Hamle algılandı ({len(board.move_stack)}): {board.peek().uci()}")
+                DASHBOARD.update_board(board, orientation, override_san_list=san_moves or None)
+            return True, dom_pieces
+
+        # Katman 3: Senkron kayması 1.2 sn sürerse canlı taşlardan tahtayı yeniden kur
+        now_ts = time.time()
+        if desync_since is None:
+            desync_since = now_ts
+            return False, dom_pieces
+
+        if (now_ts - desync_since) >= 1.2:
+            dom_turn = adapter.get_turn_from_dom(my_color)
+            if dom_turn is None and san_moves:
+                dom_turn = chess.WHITE if (len(san_moves) % 2 == 0) else chess.BLACK
+            if dom_turn is None:
+                dom_turn = not board.turn
+
+            rebuilt = rebuild_board_from_dom(dom_pieces, dom_turn)
+            if rebuilt is not None:
+                board = rebuilt
+                desync_since = None
+                last_fen_logged = board.fen()
+                turn_tr = "Beyaz" if board.turn == chess.WHITE else "Siyah"
+                log(f"[!] Tahta senkronizasyonu canlı konumdan yenilendi (sıra: {turn_tr}).")
+                DASHBOARD.update_board(board, orientation, override_san_list=san_moves or None)
+                return True, dom_pieces
+
+        return False, dom_pieces
 
     def detect_any_game_over() -> dict | None:
         ui_info = adapter.get_game_over_info(my_color=my_color, board=board)
@@ -2082,12 +2368,10 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             finish_game(over_info)
             break
 
-        dom_pieces = adapter.get_pieces()
-        if sync_board_with_dom(dom_pieces, board):
-            if len(board.move_stack) > last_move_count:
-                last_move_count = len(board.move_stack)
-                log(f"[*] Hamle algılandı ({last_move_count}): {board.peek().uci()}")
-                DASHBOARD.update_board(board, orientation)
+        synced, dom_pieces = sync_live_state()
+        if not synced:
+            time.sleep(0.2)
+            continue
 
         if board.turn == my_color and not board.is_game_over():
             DASHBOARD.update(status="Bot düşünüyor...", status_tone="")
@@ -2101,22 +2385,66 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 aborted_mid_think = detect_any_game_over()
                 if aborted_mid_think:
                     break
-                time.sleep(min(0.4, max(0.05, target_delay - (time.time() - t0))))
+                time.sleep(min(0.35, max(0.05, target_delay - (time.time() - t0))))
 
             if aborted_mid_think:
                 finish_game(aborted_mid_think)
                 break
 
+            # Tıklamadan hemen önce canlı konumun ve oynanacak taşın hâlâ yerinde olduğunu doğrula
+            live_pieces, live_anim = adapter.get_pieces_with_status()
+            expected_piece = board.piece_at(best_move.from_square)
+            if (
+                live_anim
+                or not live_pieces
+                or live_pieces != board_to_piece_map(board)
+                or expected_piece is None
+                or live_pieces.get(best_move.from_square) != expected_piece.symbol()
+            ):
+                log("[*] Hamle öncesi tahta değişimi algılandı, yeniden senkronize ediliyor...")
+                time.sleep(0.25)
+                continue
+
             clk_str = f"{remaining_clock:.0f}s" if remaining_clock is not None else "?"
             meta = f"{best_move.uci()} [{tag}] • {target_delay:.1f}s"
             log(f"    -> Hamle [{tag}] ({target_delay:.1f}s | saat:{clk_str}): {best_move.uci()}")
             DASHBOARD.update(status="Hamle oynanıyor...", status_tone="", last_move_meta=meta)
-            adapter.make_move(best_move, is_black)
 
-            time.sleep(0.45)
-            if sync_board_with_dom(adapter.get_pieces(), board):
-                last_move_count = len(board.move_stack)
-            DASHBOARD.update_board(board, orientation, eval_cp_white=eval_w_cp, mate_white=mate_w)
+            moved_on_dom = adapter.make_move(best_move, is_black)
+            if not moved_on_dom:
+                consecutive_move_failures += 1
+                log(f"[!] Hamle ekrana yansımadı ({best_move.uci()}, deneme {consecutive_move_failures}).")
+                if consecutive_move_failures >= 2:
+                    # Olası sıra/konum uyuşmazlığını temizlemek için DOM sırasını yeniden doğrula
+                    dom_turn = adapter.get_turn_from_dom(my_color)
+                    cur_pieces, _ = adapter.get_pieces_with_status()
+                    if dom_turn is not None and cur_pieces:
+                        rebuilt = rebuild_board_from_dom(cur_pieces, dom_turn)
+                        if rebuilt is not None:
+                            board = rebuilt
+                            last_fen_logged = board.fen()
+                            log("[!] Tekrarlı hamle hatası sonrası tahta DOM'dan sıfırlandı.")
+                    consecutive_move_failures = 0
+                time.sleep(0.4)
+                continue
+
+            consecutive_move_failures = 0
+
+            # Oynanan hamlenin tahtaya yerleşmesini bekle (çift hamle gönderimini engeller)
+            prev_fen = board.fen()
+            for _ in range(7):
+                time.sleep(0.2)
+                ok_after, _ = sync_live_state()
+                if ok_after and board.fen() != prev_fen:
+                    break
+
+            DASHBOARD.update_board(
+                board,
+                orientation,
+                eval_cp_white=eval_w_cp,
+                mate_white=mate_w,
+                override_san_list=adapter.get_move_list_san() or None,
+            )
             DASHBOARD.update(status="Rakip bekleniyor...", status_tone="")
         else:
             adapter.check_claim_victory()
@@ -2129,7 +2457,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                     adapter.mouse.idle_drift(adapter.get_board_box())
                 except Exception:
                     pass
-            time.sleep(0.35)
+            time.sleep(0.3)
 
 
 def build_adapter(context, page, mouse: HumanMouse) -> BaseSiteAdapter:
