@@ -10,7 +10,9 @@ import string
 import subprocess
 import threading
 import traceback
+import base64
 import urllib.request
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import chess
@@ -27,6 +29,9 @@ LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
 
 # Sabit panel linki ayarları (GitHub Secrets üzerinden verilir)
 PANEL_TOKEN_ENV = (os.getenv("PANEL_TOKEN") or "").strip()
+PANEL_REPO = (os.getenv("PANEL_REPO") or "").strip()  # Örn: kullaniciadi/satranc-panel
+PANEL_PAT = (os.getenv("PANEL_PAT") or os.getenv("WORKFLOW_PAT") or "").strip()
+PANEL_BRANCH = (os.getenv("PANEL_BRANCH") or "main").strip()
 SERVEO_SUBDOMAIN = (os.getenv("SERVEO_SUBDOMAIN") or "").strip()
 CF_TUNNEL_TOKEN = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
 CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
@@ -390,6 +395,9 @@ class LiveDashboard:
             self.token = ""
         elif PANEL_TOKEN_ENV:
             self.token = PANEL_TOKEN_ENV
+        elif PANEL_REPO and PANEL_PAT:
+            # GitHub Pages sabit paneli kullanılırken ekstra şifre girilmediyse açık bırak
+            self.token = ""
         else:
             self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
 
@@ -514,11 +522,17 @@ class LiveDashboard:
             def _send(self, code: int, content_type: str, body: bytes):
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "*")
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_OPTIONS(self):
+                self._send(204, "text/plain", b"")
 
             def do_GET(self):
                 parsed = urlparse(self.path)
@@ -694,8 +708,8 @@ class LiveDashboard:
             print("================================================================", flush=True)
             return
 
-        # 2) Öncelik: Serveo Ücretsiz Sabit Alt Alan Adı
-        if not url:
+        # 2) Öncelik: Serveo (yalnızca GitHub Pages sabit paneli tanımlı değilse)
+        if not url and not (PANEL_REPO and PANEL_PAT):
             url = self._start_serveo_static_tunnel()
 
         # 3) Yedek: Geçici rastgele tüneller (sabit link tanımlı değilse)
@@ -743,13 +757,88 @@ class LiveDashboard:
             )
 
         if url:
+            pages_url = self._publish_to_github_pages(url, online=True)
             print("================================================================", flush=True)
-            print(f"CANLI SATRANC PANELI: {self._format_public_link(url)}", flush=True)
+            if pages_url:
+                print(f"SABIT CANLI PANEL   : {self._format_public_link(pages_url)}", flush=True)
+            print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
             print("================================================================", flush=True)
         else:
             print("[!] Canlı panel linki oluşturulamadı, bot normal devam ediyor...", flush=True)
 
+    def _publish_to_github_pages(self, tunnel_url: str, online: bool = True) -> str:
+        """Aktif tünel adresini sabit GitHub Pages deposundaki live.json dosyasına yazar."""
+        if not PANEL_REPO or not PANEL_PAT or "/" not in PANEL_REPO:
+            return ""
+
+        clean_repo = PANEL_REPO.strip().strip("/")
+        owner, repo_name = clean_repo.split("/", 1)
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/live.json"
+        headers = {
+            "Authorization": f"Bearer {PANEL_PAT}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "chess-bot-panel-updater",
+            "Content-Type": "application/json",
+        }
+
+        sha = None
+        try:
+            req_get = urllib.request.Request(f"{api_url}?ref={PANEL_BRANCH}", headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=10) as resp:
+                existing = json.loads(resp.read().decode("utf-8"))
+                sha = existing.get("sha")
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                print(f"[!] GitHub Pages live.json okunamadı (HTTP {he.code}).", flush=True)
+                return ""
+        except Exception as e:
+            print(f"[!] GitHub Pages bağlantı hatası: {e}", flush=True)
+            return ""
+
+        payload_data = {
+            "online": online,
+            "url": tunnel_url.rstrip("/") if online else "",
+            "site": SITE,
+            "requires_token": bool(self.token),
+            "updated_at": int(time.time()),
+        }
+        encoded = base64.b64encode(
+            (json.dumps(payload_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        ).decode("ascii")
+
+        body = {
+            "message": "chore: canlı panel adresini güncelle" if online else "chore: canlı panel çevrimdışı",
+            "content": encoded,
+            "branch": PANEL_BRANCH,
+        }
+        if sha:
+            body["sha"] = sha
+
+        try:
+            req_put = urllib.request.Request(
+                api_url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="PUT",
+            )
+            with urllib.request.urlopen(req_put, timeout=12) as resp:
+                if resp.status not in (200, 201):
+                    print(f"[!] live.json güncellenemedi (HTTP {resp.status}).", flush=True)
+                    return ""
+        except Exception as e:
+            print(f"[!] GitHub Pages live.json güncellenemedi: {e}", flush=True)
+            return ""
+
+        if repo_name.lower() == f"{owner.lower()}.github.io":
+            return f"https://{owner}.github.io"
+        return f"https://{owner}.github.io/{repo_name}"
+
     def stop(self):
+        if PANEL_REPO and PANEL_PAT:
+            try:
+                self._publish_to_github_pages("", online=False)
+            except Exception:
+                pass
         if self.tunnel_proc is not None:
             try:
                 self.tunnel_proc.terminate()
@@ -2762,5 +2851,4 @@ def main():
 
 
 if __name__ == "__main__":
-
     main()
