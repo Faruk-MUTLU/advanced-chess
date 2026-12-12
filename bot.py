@@ -10,6 +10,11 @@ import chess
 import chess.engine
 from patchright.sync_api import sync_playwright
 
+try:
+    import mss
+except Exception:
+    mss = None
+
 SITE = (os.getenv("SITE") or "chess.com").strip().lower()
 TIME_CONTROL = (os.getenv("TIME_CONTROL") or "10+0").strip()
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/usr/games/stockfish")
@@ -241,6 +246,87 @@ def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None
             delay = min(delay, random.uniform(1.0, 2.8))
 
     return max(0.25, delay)
+
+
+# ===================== POP-UP VE ÜST BAR TEMİZLEYİCİ =====================
+
+def close_chrome_top_infobar(page, mouse: HumanMouse) -> bool:
+    """Chrome'un üstteki '--no-sandbox' uyarı çubuğunu tespit edip sağındaki '×' butonuna tıklar."""
+    if mss is None:
+        return False
+    try:
+        with mss.mss() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            w, h = mon["width"], mon["height"]
+            if w < 800 or h < 400:
+                return False
+            shot = sct.grab(mon)
+
+            def rgb_at(px: int, py: int) -> tuple[int, int, int]:
+                idx = (py * w + px) * 4
+                b, g, r = shot.bgra[idx], shot.bgra[idx + 1], shot.bgra[idx + 2]
+                return r, g, b
+
+            # Chrome'un sekme + adres çubuğu altında (y=75..105) açık renkli bilgi çubuğu var mı kontrol et
+            for check_y in (86, 92, 98):
+                r1, g1, b1 = rgb_at(int(w * 0.45), check_y)
+                r2, g2, b2 = rgb_at(int(w * 0.75), check_y)
+                is_light_bar_1 = (r1 > 215 and g1 > 205 and b1 > 150)
+                is_light_bar_2 = (r2 > 215 and g2 > 205 and b2 > 150)
+                if is_light_bar_1 and is_light_bar_2:
+                    close_x = float(w - 18)
+                    close_y = float(check_y)
+                    print("[*] Tarayıcı üst bilgi çubuğu algılandı, kapatılıyor...")
+                    mouse.click_at(close_x, close_y)
+                    time.sleep(0.3)
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def dismiss_popups_and_banners(page, mouse: HumanMouse, is_game_over_fn=None):
+    """Üst bar, çerez banner'ı ve site içi pop-up pencerelerini otomatik kapatır."""
+    close_chrome_top_infobar(page, mouse)
+
+    # Oyun sonu modalını yanlışlıkla kapatmamak için kontrol
+    if is_game_over_fn is not None:
+        try:
+            if is_game_over_fn():
+                return
+        except Exception:
+            pass
+
+    banner_and_popup_selectors = [
+        # Üst duyuru / hesap doğrulama / bildirim çubukları
+        ".header-banner-close",
+        "[data-cy='header-banner-close']",
+        ".notification-banner button[aria-label='Close']",
+        ".banner-component button[aria-label='Close']",
+        ".cc-banner-close",
+        # Çerez ve gizlilik pencereleri
+        "#onetrust-accept-btn-handler",
+        "button[data-testid='cookie-policy-manage-dialog-accept-button']",
+        ".cookie-banner button.cc-button-primary",
+        # Site içi promosyon / üyelik / bilgilendirme pop-up'ları
+        ".modal-seo-close",
+        "[data-cy='modal-close']",
+        ".cc-modal-close",
+        "[role='dialog']:not(.game-over-modal-content) button[aria-label='Close']",
+        "[role='dialog']:not(.game-over-modal-content) button[aria-label='Kapat']",
+        ".cc-modal-component:not(.game-over-modal-content) button[aria-label='Close']",
+        ".cc-modal-component:not(.game-over-modal-content) button[aria-label='Kapat']",
+    ]
+
+    for sel in banner_and_popup_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=120):
+                loc.click(timeout=1500)
+                print(f"[*] Pop-up / üst bar kapatıldı ({sel}).")
+                time.sleep(0.25)
+        except Exception:
+            pass
 
 
 # ===================== YARDIMCI FONKSİYONLAR =====================
@@ -629,12 +715,14 @@ class ChessComAdapter(BaseSiteAdapter):
         if not self.env_cookies and (not self.username or not self.password):
             raise RuntimeError("CHESS_USERNAME/CHESS_PASSWORD veya CHESS_COOKIES eksik.")
         if self.load_cached_cookies(self.env_cookies):
+            dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
             return
 
         print("[*] Chess.com giriş sayfasına gidiliyor...")
         self.page.goto("https://www.chess.com/login", wait_until="domcontentloaded", timeout=40000)
         time.sleep(3)
         self.pass_cf_if_needed()
+        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
         if self.wait_login(timeout_sec=3):
             self.save_session()
             return
@@ -655,6 +743,7 @@ class ChessComAdapter(BaseSiteAdapter):
             if self.wait_login(timeout_sec=12):
                 print(f"[+] Chess.com girişi başarılı: {self.page.url}")
                 self.save_session()
+                dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
                 return
             time.sleep(2)
 
@@ -662,7 +751,6 @@ class ChessComAdapter(BaseSiteAdapter):
         raise RuntimeError("Chess.com girişi tamamlanamadı.")
 
     def find_green_sidebar_button_box(self) -> dict | None:
-        """Dilden ve CSS sınıfından bağımsız olarak sağ paneldeki ana yeşil başlat butonunu bulur."""
         return safe_evaluate(self.page, """
         () => {
             const board = document.querySelector('wc-chess-board, chess-board');
@@ -688,7 +776,6 @@ class ChessComAdapter(BaseSiteAdapter):
         """, default=None)
 
     def click_start_play_button(self, timeout_sec: float = 10.0) -> bool:
-        """Sağ paneldeki 'Oyunu Başlatın / Start Game' butonunu bulup insansı şekilde tıklar."""
         sels = [
             "button[data-cy='new-game-index-play']",
             ".create-game-component button[class*='primary']",
@@ -703,7 +790,6 @@ class ChessComAdapter(BaseSiteAdapter):
         ]
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
-            # 1) Öncelik: dilden ve sınıf adından bağımsız yeşil sağ panel butonu
             green_box = self.find_green_sidebar_button_box()
             if green_box:
                 print(f"[*] Yeşil başlat butonu bulundu: '{green_box.get('text', '')}'")
@@ -712,7 +798,6 @@ class ChessComAdapter(BaseSiteAdapter):
                 self.mouse.click_at(tx, ty)
                 return True
 
-            # 2) Yedek: bilinen seçiciler
             for sel in sels:
                 try:
                     loc = self.page.locator(sel).first
@@ -759,7 +844,6 @@ class ChessComAdapter(BaseSiteAdapter):
             if "/game/live/" in cur and cur != prev_game_url and not self.is_game_over():
                 return True
 
-            # Sağ panelde yeşil başlatma butonu hâlâ görünüyorsa maç başlamamıştır
             if self.find_green_sidebar_button_box():
                 time.sleep(0.4)
                 continue
@@ -783,6 +867,7 @@ class ChessComAdapter(BaseSiteAdapter):
         self.page.goto("https://www.chess.com/play/online", wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.5)
         self.pass_cf_if_needed()
+        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
 
         if not self.click_start_play_button(timeout_sec=8.0):
             print("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
@@ -808,7 +893,8 @@ class ChessComAdapter(BaseSiteAdapter):
             raise RuntimeError(f"Eşleşme zaman aşımı: {self.page.url}")
 
         self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
-        time.sleep(1.2)
+        time.sleep(1.0)
+        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
         print(f"[+] Maç başladı: {self.page.url}")
         return self.page.url
 
@@ -922,11 +1008,13 @@ class LichessAdapter(BaseSiteAdapter):
         if not self.env_cookies and (not self.username or not self.password):
             raise RuntimeError("LICHESS_USERNAME/LICHESS_PASSWORD veya LICHESS_COOKIES eksik.")
         if self.load_cached_cookies(self.env_cookies):
+            dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
             return
 
         print("[*] Lichess.org giriş sayfasına gidiliyor...")
         self.page.goto("https://lichess.org/login", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
+        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
         if self.is_logged_in_dom():
             self.save_session()
             return
@@ -949,6 +1037,7 @@ class LichessAdapter(BaseSiteAdapter):
             if "/login" not in self.page.url and self.is_logged_in_dom():
                 print(f"[+] Lichess girişi başarılı: {self.page.url}")
                 self.save_session()
+                dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
                 return
             time.sleep(0.5)
 
@@ -959,6 +1048,7 @@ class LichessAdapter(BaseSiteAdapter):
         print(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.0)
+        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
 
         pool_btn = find_first_visible(self.page, [
             f".lpools div[data-id='{TIME_CONTROL}']",
@@ -975,6 +1065,7 @@ class LichessAdapter(BaseSiteAdapter):
                 try:
                     if self.page.locator("cg-board").first.is_visible(timeout=500):
                         time.sleep(1.0)
+                        dismiss_popups_and_banners(self.page, self.mouse, self.is_game_over)
                         print(f"[+] Lichess maçı başladı: {cur}")
                         return cur
                 except Exception:
@@ -1082,6 +1173,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine):
     board = chess.Board()
     last_move_count = 0
     last_idle_check = time.time()
+    last_popup_check = time.time()
 
     while True:
         if adapter.is_game_over() or board.is_game_over():
@@ -1116,8 +1208,12 @@ def play_single_game(adapter: BaseSiteAdapter, engine):
             if sync_board_with_dom(adapter.get_pieces(), board):
                 last_move_count = len(board.move_stack)
         else:
-            if time.time() - last_idle_check > random.uniform(4.0, 9.0):
-                last_idle_check = time.time()
+            now = time.time()
+            if now - last_popup_check > 5.0:
+                last_popup_check = now
+                dismiss_popups_and_banners(adapter.page, adapter.mouse, adapter.is_game_over)
+            if now - last_idle_check > random.uniform(4.0, 9.0):
+                last_idle_check = now
                 try:
                     adapter.mouse.idle_drift(adapter.get_board_box())
                 except Exception:
@@ -1145,6 +1241,11 @@ def main():
             channel="chrome",
             headless=False,
             no_viewport=True,
+            args=[
+                "--start-maximized",
+                "--disable-notifications",
+                "--disable-infobars",
+            ],
         )
         page = context.pages[0] if context.pages else context.new_page()
         mouse = HumanMouse(page)
