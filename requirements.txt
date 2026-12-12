@@ -1,0 +1,2 @@
+patchright
+python-chess==1.999
