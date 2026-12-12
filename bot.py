@@ -190,6 +190,39 @@ DASHBOARD_HTML = r"""<!doctype html>
   .mply.live-latest:not(.viewing){box-shadow:inset 0 -2px 0 #81b64c;color:#e4f2d0}
   .logs{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.45;color:#bcb9b0;max-height:140px;overflow-y:auto;white-space:pre-wrap}
   a.game-link{color:#9fd367;text-decoration:none;font-size:11px}
+  .ctrl-drawer{display:none;background:var(--card);border:1px solid #3f3d36;border-radius:10px;padding:11px 12px;flex-direction:column;gap:10px}
+  .ctrl-drawer.open{display:flex}
+  .ctrl-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:6px;border-bottom:1px solid var(--border)}
+  .ctrl-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#d6e8b8;display:flex;align-items:center;gap:6px}
+  .ctrl-lock-view{display:flex;flex-direction:column;gap:8px}
+  .ctrl-lock-hint{font-size:12px;color:var(--muted);line-height:1.45}
+  .ctrl-lock-row{display:flex;gap:7px}
+  .ctrl-input{width:100%;background:#161512;border:1px solid var(--border);border-radius:7px;padding:7px 9px;color:var(--text);font-size:13px;outline:none}
+  .ctrl-input:focus{border-color:var(--accent)}
+  .ctrl-select{width:100%;background:#161512;border:1px solid var(--border);border-radius:7px;padding:7px 8px;color:var(--text);font-size:13px;outline:none}
+  .ctrl-select:focus{border-color:var(--accent)}
+  .ctrl-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .ctrl-field{display:flex;flex-direction:column;gap:4px}
+  .ctrl-field.full{grid-column:1 / -1}
+  .ctrl-label{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
+  .ctrl-label b{color:var(--text);font-weight:600}
+  .ctrl-stepper{display:flex;align-items:center;gap:6px}
+  .ctrl-stepper .step-val{flex:1;text-align:center;font-weight:700;font-size:13px;padding:6px 8px;background:#161512;border:1px solid var(--border);border-radius:7px;font-variant-numeric:tabular-nums}
+  .ctrl-btn{background:#2d2b27;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 11px;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:5px;transition:background .12s,border-color .12s,opacity .12s}
+  .ctrl-btn:hover:not(:disabled){background:#3a3832}
+  .ctrl-btn:active:not(:disabled){transform:scale(0.97)}
+  .ctrl-btn:disabled{opacity:.45;cursor:default}
+  .ctrl-btn.primary{background:var(--accent);color:#111;border-color:var(--accent)}
+  .ctrl-btn.primary:hover:not(:disabled){background:#90c55b}
+  .ctrl-btn.warn{background:#3d3117;color:#fcd34d;border-color:#785c22}
+  .ctrl-btn.warn:hover:not(:disabled){background:#4d3e1d}
+  .ctrl-btn.danger{background:#3f1d1d;color:#fca5a5;border-color:#7f2b2b}
+  .ctrl-btn.danger:hover:not(:disabled){background:#552424}
+  .ctrl-btn.danger.armed{background:#b91c1c;color:#fff;border-color:#ef4444}
+  .ctrl-actions-row{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding-top:4px;border-top:1px solid var(--border)}
+  .ctrl-msg{font-size:11px;min-height:15px;color:var(--muted)}
+  .ctrl-msg.ok{color:#86efac}
+  .ctrl-msg.err{color:#fca5a5}
 </style>
 </head>
 <body>
@@ -200,6 +233,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span id="scorePill" class="pill score">G:0 B:0 M:0</span>
       <span id="gamePill" class="pill">Maç 0/0</span>
       <span id="accPill" class="pill">%--</span>
+      <button id="ctrlToggleBtn" class="icon-btn" type="button" title="Canlı kontrol ayarları">⚙️</button>
       <button id="soundBtn" class="icon-btn active" type="button" title="Sesler">🔊</button>
       <button id="flipBtn" class="icon-btn" type="button" title="Tahtayı çevir">⇅</button>
     </div>
@@ -210,6 +244,74 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="status-actions">
       <span id="moveMeta" class="move-meta">--</span>
     </div>
+  </div>
+
+  <div id="ctrlDrawer" class="ctrl-drawer">
+    <div class="ctrl-head">
+      <span class="ctrl-title">⚙️ Canlı Bot Kontrolü</span>
+      <button id="ctrlLockBtn" class="btn-mini" type="button" style="display:none" title="Şifreyi temizle ve kilitle">🔒 Kilitle</button>
+    </div>
+
+    <div id="ctrlLockView" class="ctrl-lock-view">
+      <div class="ctrl-lock-hint">Maçı herkes şifresiz izleyebilir. Ayarları değiştirmek için panel şifresini (<b>PANEL_TOKEN</b>) girin:</div>
+      <div class="ctrl-lock-row">
+        <input id="ctrlPwdInput" class="ctrl-input" type="password" placeholder="Panel şifresi">
+        <button id="ctrlUnlockBtn" class="ctrl-btn primary" type="button">Kilidi Aç</button>
+      </div>
+    </div>
+
+    <div id="ctrlFormView" style="display:none;flex-direction:column;gap:9px">
+      <div class="ctrl-grid">
+        <div class="ctrl-field">
+          <label class="ctrl-label" for="ctrlAcc"><span>Doğruluk</span><b>anında</b></label>
+          <select id="ctrlAcc" class="ctrl-select">
+            <option value="60-70">%60-70</option>
+            <option value="70-80">%70-80</option>
+            <option value="80-90">%80-90</option>
+            <option value="90-95">%90-95</option>
+            <option value="99 (Tam Güç)">%99 (Tam Güç)</option>
+          </select>
+        </div>
+        <div class="ctrl-field">
+          <label class="ctrl-label" for="ctrlTc"><span>Maç Süresi</span><b>sonraki</b></label>
+          <select id="ctrlTc" class="ctrl-select">
+            <option value="10+0">10+0</option>
+            <option value="10+5">10+5</option>
+            <option value="5+0">5+0</option>
+            <option value="5+3">5+3</option>
+            <option value="3+0">3+0</option>
+            <option value="3+2">3+2</option>
+          </select>
+        </div>
+        <div class="ctrl-field">
+          <label class="ctrl-label" for="ctrlMinThink"><span>Min Düşünme (sn)</span></label>
+          <input id="ctrlMinThink" class="ctrl-input" type="number" step="0.1" min="0.2" max="30" value="1.5">
+        </div>
+        <div class="ctrl-field">
+          <label class="ctrl-label" for="ctrlMaxThink"><span>Maks Düşünme (sn)</span></label>
+          <input id="ctrlMaxThink" class="ctrl-input" type="number" step="0.1" min="0.2" max="30" value="5.5">
+        </div>
+        <div class="ctrl-field full">
+          <button id="ctrlApplyBtn" class="ctrl-btn primary" type="button">✓ Ayarları Uygula</button>
+        </div>
+        <div class="ctrl-field full">
+          <span class="ctrl-label"><span>Maç Sayısı Yönetimi</span><b>canlı</b></span>
+          <div class="ctrl-stepper">
+            <button id="ctrlGamesMinus" class="ctrl-btn" type="button">−1 Maç</button>
+            <div id="ctrlGamesVal" class="step-val">0 / 1 maç</div>
+            <button id="ctrlGamesPlus" class="ctrl-btn" type="button">+1 Maç</button>
+            <button id="ctrlStopAfterBtn" class="ctrl-btn warn" type="button" title="Mevcut maç bitince dur">Son Maç</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ctrl-actions-row">
+        <button id="ctrlPauseBtn" class="ctrl-btn warn" type="button">⏸ Duraklat</button>
+        <button id="ctrlStopNowBtn" class="ctrl-btn danger" type="button">⏹ Botu Durdur</button>
+      </div>
+    </div>
+
+    <div id="ctrlMsg" class="ctrl-msg"></div>
   </div>
 
   <div class="eval-wrap">
@@ -868,8 +970,6 @@ function render(s) {
   latestState = s;
   const dot = document.getElementById("dot");
   dot.className = "dot live";
-  const authEl = document.getElementById("authBox");
-  if (authEl) authEl.classList.remove("show");
   if (typeof updateDirectTunnelButton === "function") updateDirectTunnelButton(false);
 
   document.getElementById("siteName").textContent = s.site || "Chess Bot";
@@ -932,6 +1032,9 @@ function render(s) {
   }
 
   redrawCurrentView(animSpec);
+  if (typeof syncControlPanelFromState === "function") {
+    syncControlPanelFromState(s);
+  }
 
   const logsEl = document.getElementById("logs");
   logsEl.textContent = (s.logs || []).join("\n");
@@ -1007,12 +1110,324 @@ function initControls() {
   updateReviewControls(0, 0);
 }
 
-const TOKEN = "__TOKEN__";
+
+// ===================== CANLI KONTROL MENÜSÜ (ŞİFRE KORUMALI) =====================
+
+let controlToken = "";
+try {
+  controlToken = localStorage.getItem("chess_panel_control_token") || localStorage.getItem("chess_panel_token") || "";
+} catch (e) {}
+const _urlK = new URLSearchParams(window.location.search).get("k");
+if (_urlK) {
+  controlToken = _urlK;
+  try { localStorage.setItem("chess_panel_control_token", _urlK); } catch (e) {}
+}
+
+let controlDrawerOpen = false;
+let controlUnlocked = false;
+let controlRequirePwd = true;
+let lastSyncedConfigVer = -1;
+let stopArmedUntil = 0;
+let stopArmTimer = null;
+
+function getApiBase() {
+  if (typeof activeTunnelUrl === "string") {
+    return activeTunnelUrl;
+  }
+  return "";
+}
+
+function setCtrlMsg(text, tone = "") {
+  const el = document.getElementById("ctrlMsg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "ctrl-msg" + (tone ? (" " + tone) : "");
+}
+
+function updateControlLockUI() {
+  const lockView = document.getElementById("ctrlLockView");
+  const formView = document.getElementById("ctrlFormView");
+  const lockBtn = document.getElementById("ctrlLockBtn");
+  if (!lockView || !formView) return;
+
+  const canShowForm = !controlRequirePwd || controlUnlocked;
+  lockView.style.display = canShowForm ? "none" : "flex";
+  formView.style.display = canShowForm ? "flex" : "none";
+  if (lockBtn) {
+    lockBtn.style.display = (controlRequirePwd && controlUnlocked) ? "inline-flex" : "none";
+  }
+}
+
+function populateControlFields(s, force = false) {
+  if (!s) return;
+  const ver = Number(s.config_version || 0);
+  const accEl = document.getElementById("ctrlAcc");
+  const tcEl = document.getElementById("ctrlTc");
+  const minEl = document.getElementById("ctrlMinThink");
+  const maxEl = document.getElementById("ctrlMaxThink");
+  const gamesValEl = document.getElementById("ctrlGamesVal");
+  const pauseBtn = document.getElementById("ctrlPauseBtn");
+  const stopAfterBtn = document.getElementById("ctrlStopAfterBtn");
+
+  if (gamesValEl) {
+    const curG = s.game_idx || 0;
+    const maxG = s.max_games || 1;
+    gamesValEl.textContent = `${curG} / ${maxG} maç`;
+  }
+  if (stopAfterBtn) {
+    const curG = Math.max(1, s.game_idx || 1);
+    const maxG = s.max_games || 1;
+    stopAfterBtn.disabled = (maxG <= curG);
+  }
+  if (pauseBtn) {
+    const isPaused = Boolean(s.paused);
+    pauseBtn.textContent = isPaused ? "▶ Devam Et" : "⏸ Duraklat";
+    pauseBtn.className = isPaused ? "ctrl-btn primary" : "ctrl-btn warn";
+  }
+
+  if (!force && ver === lastSyncedConfigVer) return;
+  lastSyncedConfigVer = ver;
+
+  const activeEl = document.activeElement;
+  if (accEl && activeEl !== accEl && s.accuracy_profile) {
+    accEl.value = s.accuracy_profile;
+  }
+  if (tcEl && activeEl !== tcEl && s.time_control) {
+    tcEl.value = s.time_control;
+  }
+  if (minEl && activeEl !== minEl && typeof s.min_think_sec === "number") {
+    minEl.value = s.min_think_sec.toFixed(1);
+  }
+  if (maxEl && activeEl !== maxEl && typeof s.max_think_sec === "number") {
+    maxEl.value = s.max_think_sec.toFixed(1);
+  }
+}
+
+function syncControlPanelFromState(s) {
+  if (!s) return;
+  if (typeof s.controls_require_password === "boolean") {
+    controlRequirePwd = s.controls_require_password;
+  }
+  updateControlLockUI();
+  populateControlFields(s, false);
+}
+
+async function sendControlRequest(payload) {
+  const base = getApiBase();
+  if (typeof activeTunnelUrl === "string" && !base) {
+    setCtrlMsg("Bot çevrimdışı — bağlantı kurulunca ayar yapılabilir.", "err");
+    return null;
+  }
+
+  const headers = { "Content-Type": "application/json" };
+  if (controlToken) headers["X-Panel-Token"] = controlToken;
+  if (base && base.includes("pinggy")) headers["X-Pinggy-No-Screen"] = "1";
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 7000);
+  try {
+    const res = await fetch(base + "/control", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      cache: "no-store",
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+
+    if (res.status === 401 || res.status === 403) {
+      controlUnlocked = false;
+      updateControlLockUI();
+      setCtrlMsg(data.error || "Panel şifresi hatalı!", "err");
+      return null;
+    }
+    if (!res.ok || data.ok === false) {
+      setCtrlMsg(data.error || ("İstek başarısız (HTTP " + res.status + ")"), "err");
+      return null;
+    }
+    return data;
+  } catch (e) {
+    clearTimeout(timer);
+    setCtrlMsg("Sunucuya ulaşılamadı, tekrar deneyin.", "err");
+    return null;
+  }
+}
+
+async function tryUnlockWithToken(tok, silent = false) {
+  const clean = (tok || "").trim();
+  if (!clean) {
+    if (!silent) setCtrlMsg("Lütfen şifreyi girin.", "err");
+    return false;
+  }
+  controlToken = clean;
+  if (!silent) setCtrlMsg("Şifre doğrulanıyor...");
+  const resp = await sendControlRequest({ action: "auth" });
+  if (resp && resp.ok) {
+    controlUnlocked = true;
+    try { localStorage.setItem("chess_panel_control_token", clean); } catch (e) {}
+    const inp = document.getElementById("ctrlPwdInput");
+    if (inp) inp.value = "";
+    updateControlLockUI();
+    populateControlFields(latestState, true);
+    setCtrlMsg(silent ? "" : "Kontrol kilidi açıldı.", silent ? "" : "ok");
+    return true;
+  }
+  if (silent) {
+    setCtrlMsg("");
+  }
+  return false;
+}
+
+function initControlMenu() {
+  const toggleBtn = document.getElementById("ctrlToggleBtn");
+  const drawer = document.getElementById("ctrlDrawer");
+  if (!toggleBtn || !drawer) return;
+
+  toggleBtn.addEventListener("click", async () => {
+    controlDrawerOpen = !controlDrawerOpen;
+    drawer.classList.toggle("open", controlDrawerOpen);
+    toggleBtn.classList.toggle("active", controlDrawerOpen);
+    if (controlDrawerOpen) {
+      updateControlLockUI();
+      populateControlFields(latestState, true);
+      if (controlRequirePwd && !controlUnlocked && controlToken && (! (typeof activeTunnelUrl === "string") || activeTunnelUrl)) {
+        await tryUnlockWithToken(controlToken, true);
+      }
+    }
+  });
+
+  const unlockBtn = document.getElementById("ctrlUnlockBtn");
+  const pwdInput = document.getElementById("ctrlPwdInput");
+  if (unlockBtn && pwdInput) {
+    unlockBtn.addEventListener("click", () => tryUnlockWithToken(pwdInput.value, false));
+    pwdInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        tryUnlockWithToken(pwdInput.value, false);
+      }
+    });
+  }
+
+  const lockBtn = document.getElementById("ctrlLockBtn");
+  if (lockBtn) {
+    lockBtn.addEventListener("click", () => {
+      controlUnlocked = false;
+      controlToken = "";
+      try {
+        localStorage.removeItem("chess_panel_control_token");
+        localStorage.removeItem("chess_panel_token");
+      } catch (e) {}
+      updateControlLockUI();
+      setCtrlMsg("Kontroller kilitlendi.");
+    });
+  }
+
+  const applyBtn = document.getElementById("ctrlApplyBtn");
+  if (applyBtn) {
+    applyBtn.addEventListener("click", async () => {
+      const acc = document.getElementById("ctrlAcc").value;
+      const tc = document.getElementById("ctrlTc").value;
+      const minT = parseFloat(document.getElementById("ctrlMinThink").value.replace(",", "."));
+      const maxT = parseFloat(document.getElementById("ctrlMaxThink").value.replace(",", "."));
+      if (Number.isNaN(minT) || Number.isNaN(maxT) || minT < 0 || maxT < 0) {
+        setCtrlMsg("Geçerli düşünme süresi girin.", "err");
+        return;
+      }
+      setCtrlMsg("Ayarlar gönderiliyor...");
+      const resp = await sendControlRequest({
+        action: "update",
+        accuracy_profile: acc,
+        time_control: tc,
+        min_think_sec: minT,
+        max_think_sec: maxT
+      });
+      if (resp && resp.ok) {
+        setCtrlMsg("✓ Ayarlar güncellendi (bir sonraki hamlede geçerli).", "ok");
+        if (resp.state) render(resp.state);
+      }
+    });
+  }
+
+  const minusBtn = document.getElementById("ctrlGamesMinus");
+  const plusBtn = document.getElementById("ctrlGamesPlus");
+  const stopAfterBtn = document.getElementById("ctrlStopAfterBtn");
+  if (minusBtn) {
+    minusBtn.addEventListener("click", async () => {
+      const resp = await sendControlRequest({ action: "update", delta_games: -1 });
+      if (resp && resp.ok) {
+        setCtrlMsg(`✓ Toplam maç hedefi: ${resp.max_games}`, "ok");
+        if (resp.state) render(resp.state);
+      }
+    });
+  }
+  if (plusBtn) {
+    plusBtn.addEventListener("click", async () => {
+      const resp = await sendControlRequest({ action: "update", delta_games: 1 });
+      if (resp && resp.ok) {
+        setCtrlMsg(`✓ Toplam maç hedefi: ${resp.max_games}`, "ok");
+        if (resp.state) render(resp.state);
+      }
+    });
+  }
+  if (stopAfterBtn) {
+    stopAfterBtn.addEventListener("click", async () => {
+      const resp = await sendControlRequest({ action: "update", stop_after_game: true });
+      if (resp && resp.ok) {
+        setCtrlMsg("✓ Bu maç bitince bot duracak.", "ok");
+        if (resp.state) render(resp.state);
+      }
+    });
+  }
+
+  const pauseBtn = document.getElementById("ctrlPauseBtn");
+  if (pauseBtn) {
+    pauseBtn.addEventListener("click", async () => {
+      const nextPaused = !(latestState && latestState.paused);
+      const resp = await sendControlRequest({ action: "update", paused: nextPaused });
+      if (resp && resp.ok) {
+        setCtrlMsg(nextPaused ? "⏸ Bot duraklatıldı." : "▶ Bot devam ediyor.", "ok");
+        if (resp.state) render(resp.state);
+      }
+    });
+  }
+
+  const stopNowBtn = document.getElementById("ctrlStopNowBtn");
+  if (stopNowBtn) {
+    stopNowBtn.addEventListener("click", async () => {
+      const now = Date.now();
+      if (now > stopArmedUntil) {
+        stopArmedUntil = now + 4500;
+        stopNowBtn.classList.add("armed");
+        stopNowBtn.textContent = "Emin misin? Tekrar bas";
+        if (stopArmTimer) clearTimeout(stopArmTimer);
+        stopArmTimer = setTimeout(() => {
+          stopArmedUntil = 0;
+          stopNowBtn.classList.remove("armed");
+          stopNowBtn.textContent = "⏹ Botu Durdur";
+        }, 4600);
+        return;
+      }
+      stopArmedUntil = 0;
+      if (stopArmTimer) clearTimeout(stopArmTimer);
+      stopNowBtn.classList.remove("armed");
+      stopNowBtn.textContent = "⏹ Durduruluyor...";
+      const resp = await sendControlRequest({ action: "update", stop_now: true });
+      if (resp && resp.ok) {
+        setCtrlMsg("✓ Durdurma komutu gönderildi, bot kapanıyor...", "ok");
+      }
+      stopNowBtn.textContent = "⏹ Botu Durdur";
+    });
+  }
+
+  updateControlLockUI();
+}
+
 
 async function poll() {
   try {
-    const qs = TOKEN ? ("?k=" + encodeURIComponent(TOKEN) + "&t=" + Date.now()) : ("?t=" + Date.now());
-    const res = await fetch("/state.json" + qs, { cache: "no-store" });
+    const res = await fetch("/state.json?t=" + Date.now(), { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     render(data);
@@ -1025,6 +1440,7 @@ async function poll() {
 }
 
 initControls();
+initControlMenu();
 poll();
 
 </script>
@@ -1036,17 +1452,20 @@ poll();
 class LiveDashboard:
     """Botun durumunu bellekte tutar; otomatik yeniden bağlanan (watchdog) tünel ile yayınlar."""
 
+    VALID_ACCURACY_PROFILES = ("60-70", "70-80", "80-90", "90-95", "99 (Tam Güç)")
+    VALID_TIME_CONTROLS = ("10+0", "10+5", "5+0", "5+3", "3+0", "3+2")
+
     def __init__(self, port: int = 6080):
         self.port = port
+        # İzleme herkese açıktır; şifre yalnızca kontrol menüsünden ayar değiştirmek için istenir.
+        self._ephemeral_control_token = False
         if PANEL_TOKEN_ENV.lower() in ("none", "off", "0", "false"):
-            self.token = ""
+            self.control_token = ""
         elif PANEL_TOKEN_ENV:
-            self.token = PANEL_TOKEN_ENV
-        elif PANEL_REPO and PANEL_PAT:
-            # GitHub Pages sabit paneli kullanılırken ekstra şifre girilmediyse açık bırak
-            self.token = ""
+            self.control_token = PANEL_TOKEN_ENV
         else:
-            self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+            self.control_token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+            self._ephemeral_control_token = True
 
         self.lock = threading.Lock()
         self._tunnel_lock = threading.Lock()
@@ -1065,6 +1484,13 @@ class LiveDashboard:
             "draws": 0,
             "losses": 0,
             "accuracy_profile": ACCURACY_PROFILE,
+            "time_control": TIME_CONTROL,
+            "min_think_sec": round(MIN_THINK_SEC, 2),
+            "max_think_sec": round(MAX_THINK_SEC, 2),
+            "paused": False,
+            "stop_requested": False,
+            "controls_require_password": bool(self.control_token),
+            "config_version": 1,
             "game_url": "",
             "fen": chess.STARTING_FEN,
             "orientation": "white",
@@ -1094,6 +1520,102 @@ class LiveDashboard:
             "last_move_meta": "--",
             "logs": [],
         }
+
+    def get_config(self, key: str, default=None):
+        with self.lock:
+            return self.state.get(key, default)
+
+    def is_paused(self) -> bool:
+        with self.lock:
+            return bool(self.state.get("paused", False))
+
+    def is_stop_requested(self) -> bool:
+        with self.lock:
+            return bool(self.state.get("stop_requested", False))
+
+    def apply_control_update(self, body: dict) -> dict:
+        changes: list[str] = []
+        with self.lock:
+            if "accuracy_profile" in body:
+                acc = str(body.get("accuracy_profile") or "").strip()
+                if acc in self.VALID_ACCURACY_PROFILES:
+                    if acc != self.state["accuracy_profile"]:
+                        self.state["accuracy_profile"] = acc
+                        changes.append(f"Doğruluk=%{acc}")
+
+            if "time_control" in body:
+                tc = str(body.get("time_control") or "").strip()
+                if tc in self.VALID_TIME_CONTROLS:
+                    if tc != self.state["time_control"]:
+                        self.state["time_control"] = tc
+                        changes.append(f"Süre={tc}")
+
+            if "min_think_sec" in body or "max_think_sec" in body:
+                cur_min = float(self.state["min_think_sec"])
+                cur_max = float(self.state["max_think_sec"])
+                try:
+                    if "min_think_sec" in body:
+                        cur_min = max(0.2, min(30.0, float(body["min_think_sec"])))
+                    if "max_think_sec" in body:
+                        cur_max = max(0.2, min(30.0, float(body["max_think_sec"])))
+                except (TypeError, ValueError):
+                    pass
+                if cur_max < cur_min:
+                    cur_min, cur_max = cur_max, cur_min
+                cur_min = round(cur_min, 2)
+                cur_max = round(cur_max, 2)
+                if cur_min != self.state["min_think_sec"] or cur_max != self.state["max_think_sec"]:
+                    self.state["min_think_sec"] = cur_min
+                    self.state["max_think_sec"] = cur_max
+                    changes.append(f"Düşünme={cur_min:.1f}-{cur_max:.1f}s")
+
+            cur_game = max(1, int(self.state.get("game_idx") or 1))
+            if body.get("stop_after_game"):
+                if self.state["max_games"] != cur_game:
+                    self.state["max_games"] = cur_game
+                    changes.append(f"Son maç ({cur_game})")
+            elif "delta_games" in body:
+                try:
+                    delta = int(body["delta_games"])
+                except (TypeError, ValueError):
+                    delta = 0
+                new_max = max(cur_game, min(50, int(self.state["max_games"]) + delta))
+                if new_max != self.state["max_games"]:
+                    self.state["max_games"] = new_max
+                    changes.append(f"Maç={new_max}")
+            elif "max_games" in body:
+                try:
+                    new_max = max(cur_game, min(50, int(body["max_games"])))
+                    if new_max != self.state["max_games"]:
+                        self.state["max_games"] = new_max
+                        changes.append(f"Maç={new_max}")
+                except (TypeError, ValueError):
+                    pass
+
+            if "paused" in body:
+                new_paused = bool(body["paused"])
+                if new_paused != self.state["paused"]:
+                    self.state["paused"] = new_paused
+                    changes.append("Duraklatıldı" if new_paused else "Devam ettirildi")
+
+            if body.get("stop_now"):
+                self.state["stop_requested"] = True
+                self.state["paused"] = False
+                self.state["status"] = "Panelden durdurma istendi..."
+                self.state["status_tone"] = "draw"
+                changes.append("Acil durdurma")
+
+            self.state["config_version"] = int(self.state.get("config_version", 1)) + 1
+            snapshot = dict(self.state)
+            max_g = self.state["max_games"]
+
+        if changes:
+            msg = "[*] Panel komutu: " + ", ".join(changes)
+            print(msg, flush=True)
+            self.add_log(msg)
+            snapshot["logs"] = list(self.state["logs"])
+
+        return {"ok": True, "max_games": max_g, "changes": changes, "state": snapshot}
 
     def add_log(self, msg: str):
         ts = time.strftime("%H:%M:%S")
@@ -1258,14 +1780,18 @@ class LiveDashboard:
         self.update(**updates)
 
     def _format_public_link(self, base_url: str) -> str:
-        clean = base_url.rstrip("/")
-        if self.token:
-            return f"{clean}/?k={self.token}"
-        return f"{clean}/"
+        return f"{base_url.rstrip('/')}/"
+
+    def _check_control_token(self, provided: str) -> bool:
+        if not self.control_token:
+            return True
+        if not provided:
+            return False
+        return secrets.compare_digest(str(provided).strip(), self.control_token)
 
     def _start_http_server(self):
         dash = self
-        html_bytes = DASHBOARD_HTML.replace("__TOKEN__", self.token).encode("utf-8")
+        html_bytes = DASHBOARD_HTML.encode("utf-8")
 
         class ReusableThreadingHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
@@ -1284,19 +1810,13 @@ class LiveDashboard:
             def log_message(self, fmt, *args):
                 return
 
-            def _authorized(self, query) -> bool:
-                if not dash.token:
-                    return True
-                vals = query.get("k", [])
-                return len(vals) > 0 and vals[0] == dash.token
-
             def _send(self, code: int, content_type: str, body: bytes):
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "*")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Panel-Token, X-Pinggy-No-Screen")
                     self.send_header("Access-Control-Max-Age", "86400")
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                     self.send_header("Content-Length", str(len(body)))
@@ -1307,19 +1827,17 @@ class LiveDashboard:
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     pass
 
+            def _send_json(self, code: int, obj: dict):
+                self._send(code, "application/json; charset=utf-8", json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
             def do_OPTIONS(self):
                 self._send(204, "text/plain", b"")
 
             def do_GET(self):
                 parsed = urlparse(self.path)
-                query = parse_qs(parsed.query)
 
                 if parsed.path == "/health":
                     self._send(200, "text/plain", b"ok")
-                    return
-
-                if not self._authorized(query):
-                    self._send(403, "text/plain", b"Forbidden")
                     return
 
                 if parsed.path == "/state.json":
@@ -1329,6 +1847,41 @@ class LiveDashboard:
                     return
 
                 self._send(200, "text/html; charset=utf-8", html_bytes)
+
+            def do_POST(self):
+                parsed = urlparse(self.path)
+                if parsed.path not in ("/control", "/config"):
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    return
+
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length < 0 or length > 16384:
+                    self._send_json(413, {"ok": False, "error": "Payload too large"})
+                    return
+
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(body, dict):
+                        body = {}
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "Geçersiz JSON"})
+                    return
+
+                provided_token = (self.headers.get("X-Panel-Token") or body.get("token") or "").strip()
+                if not dash._check_control_token(provided_token):
+                    self._send_json(403, {"ok": False, "error": "Panel şifresi hatalı!"})
+                    return
+
+                if body.get("action") == "auth":
+                    self._send_json(200, {"ok": True, "authenticated": True})
+                    return
+
+                result = dash.apply_control_update(body)
+                self._send_json(200, result)
 
         self.server = ReusableThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1648,9 +2201,8 @@ class LiveDashboard:
             self.active_url = url
 
         if url == "CLOUDFLARE_NAMED_ACTIVE":
-            suffix = f"/?k={self.token}" if self.token else "/"
             print("================================================================", flush=True)
-            print(f"SABIT CLOUDFLARE TUNELI AKTIF (Parametre: {suffix})", flush=True)
+            print("SABIT CLOUDFLARE TUNELI AKTIF", flush=True)
             print("================================================================", flush=True)
         elif url:
             pages_url = self._publish_to_github_pages(url, online=True)
@@ -1658,6 +2210,12 @@ class LiveDashboard:
             if pages_url:
                 print(f"SABIT CANLI PANEL   : {self._format_public_link(pages_url)}", flush=True)
             print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
+            if self._ephemeral_control_token and self.control_token:
+                print(f"GECICI KONTROL SIFRESI: {self.control_token} (Kalici sifre icin PANEL_TOKEN secret ekleyin)", flush=True)
+            elif self.control_token:
+                print("KONTROL MENUSU      : PANEL_TOKEN sifresi ile korumali (izleme herkese acik)", flush=True)
+            else:
+                print("KONTROL MENUSU      : Sifresiz (PANEL_TOKEN=none)", flush=True)
             print("================================================================", flush=True)
         else:
             print("[!] Canlı panel linki oluşturulamadı, arka planda tekrar denenecek...", flush=True)
@@ -1699,7 +2257,8 @@ class LiveDashboard:
             "online": online,
             "url": tunnel_url.rstrip("/") if online else "",
             "site": SITE,
-            "requires_token": bool(self.token),
+            "requires_token": False,
+            "controls_require_password": bool(self.control_token),
             "updated_at": int(time.time()),
         }
         encoded = base64.b64encode(
@@ -1954,7 +2513,7 @@ def choose_human_move(
     if len(legal_moves) == 1:
         return legal_moves[0], "forced", None, None
 
-    cfg = ACCURACY_CONFIGS.get(ACCURACY_PROFILE)
+    cfg = ACCURACY_CONFIGS.get(DASHBOARD.get_config("accuracy_profile", ACCURACY_PROFILE))
     if not cfg:
         info = engine.analyse(board, chess.engine.Limit(time=0.45))
         pv = info.get("pv")
@@ -2018,23 +2577,27 @@ def choose_human_move(
 
 def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None) -> float:
     ply = len(board.move_stack)
+    min_t = float(DASHBOARD.get_config("min_think_sec", MIN_THINK_SEC))
+    max_t = float(DASHBOARD.get_config("max_think_sec", MAX_THINK_SEC))
+    if max_t < min_t:
+        min_t, max_t = max_t, min_t
 
     if tag == "forced":
         delay = random.uniform(0.35, 1.05)
     elif tag == "book":
-        delay = random.uniform(0.55, min(2.1, max(1.2, MIN_THINK_SEC)))
+        delay = random.uniform(0.55, min(2.1, max(1.2, min_t)))
     elif tag == "recapture":
-        delay = random.uniform(0.5, min(1.85, max(1.1, MIN_THINK_SEC)))
+        delay = random.uniform(0.5, min(1.85, max(1.1, min_t)))
     elif tag == "mate":
         delay = random.uniform(0.45, 1.35)
     else:
-        mode = MIN_THINK_SEC + (MAX_THINK_SEC - MIN_THINK_SEC) * 0.35
-        delay = random.triangular(MIN_THINK_SEC, MAX_THINK_SEC, mode)
+        mode = min_t + (max_t - min_t) * 0.35
+        delay = random.triangular(min_t, max_t, mode)
 
         legal_cnt = len(list(board.legal_moves))
         if ply >= 12 and legal_cnt >= 22 and random.random() < 0.14:
             delay *= random.uniform(1.6, 2.6)
-            delay = min(delay, MAX_THINK_SEC * 2.8)
+            delay = min(delay, max_t * 2.8)
 
     if remaining_sec is not None:
         if remaining_sec < 25:
@@ -3161,7 +3724,7 @@ class ChessComAdapter(BaseSiteAdapter):
                 return ""
 
         base_min = 10
-        m_tc = re.match(r"^\s*(\d+)", TIME_CONTROL)
+        m_tc = re.match(r"^\s*(\d+)", str(DASHBOARD.get_config("time_control", TIME_CONTROL)))
         if m_tc:
             base_min = int(m_tc.group(1))
         if base_min < 3:
@@ -3789,15 +4352,16 @@ class LichessAdapter(BaseSiteAdapter):
         """, default=False))
 
     def start_new_game(self, prev_game_url: str = "") -> str:
-        DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
-        log(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
+        cur_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
+        DASHBOARD.update(status=f"Lichess rakip aranıyor ({cur_tc})...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
+        log(f"[*] Lichess yeni maç başlatılıyor ({cur_tc})...")
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
         self.pass_cf_if_needed()
         dismiss_popups_and_banners(self.page, self.is_game_over)
 
         pool_btn = find_first_visible(self.page, [
-            f".lpools div[data-id='{TIME_CONTROL}']",
+            f".lpools div[data-id='{cur_tc}']",
             ".lpools div[data-id='10+0']",
             ".lpools > div"
         ], timeout_ms=12000)
@@ -4260,6 +4824,11 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                     last_players_logged = cur_sig
                     log(f"[*] Oyuncular güncellendi: {cur_sig}")
 
+        if DASHBOARD.is_stop_requested():
+            log("[!] Panelden acil durdurma istendi, maç döngüsünden çıkılıyor.")
+            DASHBOARD.update(status="Panelden durduruldu", status_tone="draw")
+            break
+
         over_info = detect_any_game_over()
         if over_info:
             finish_game(over_info)
@@ -4270,6 +4839,11 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             time.sleep(0.2)
             continue
 
+        if DASHBOARD.is_paused():
+            DASHBOARD.update(status="Duraklatıldı (Panel)", status_tone="draw")
+            time.sleep(0.35)
+            continue
+
         if board.turn == my_color and not board.is_game_over():
             DASHBOARD.update(status="Bot düşünüyor...", status_tone="")
             t0 = time.time()
@@ -4278,7 +4852,11 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             target_delay = compute_think_time(board, tag, remaining_clock)
 
             aborted_mid_think = None
+            stopped_or_paused = False
             while (time.time() - t0) < target_delay:
+                if DASHBOARD.is_stop_requested() or DASHBOARD.is_paused():
+                    stopped_or_paused = True
+                    break
                 aborted_mid_think = detect_any_game_over()
                 if aborted_mid_think:
                     break
@@ -4287,6 +4865,8 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             if aborted_mid_think:
                 finish_game(aborted_mid_think)
                 break
+            if stopped_or_paused:
+                continue
 
             live_pieces, live_anim = adapter.get_pieces_with_status()
             expected_piece = board.piece_at(best_move.from_square)
@@ -4393,17 +4973,37 @@ def main():
             adapter.login()
             logged_in = True
             prev_url = ""
-            for game_idx in range(1, MAX_GAMES + 1):
+            game_idx = 0
+            while not DASHBOARD.is_stop_requested():
+                cur_max = int(DASHBOARD.get_config("max_games", MAX_GAMES))
+                if game_idx >= cur_max:
+                    break
+                game_idx += 1
                 DASHBOARD.update(game_idx=game_idx)
-                log(f"========== MAÇ {game_idx}/{MAX_GAMES} ==========")
+                log(f"========== MAÇ {game_idx}/{cur_max} ==========")
                 prev_url = adapter.start_new_game(prev_game_url=prev_url)
+                if DASHBOARD.is_stop_requested():
+                    break
                 play_single_game(adapter, engine, prev_url)
-                if game_idx < MAX_GAMES:
+                if DASHBOARD.is_stop_requested():
+                    break
+                cur_max = int(DASHBOARD.get_config("max_games", MAX_GAMES))
+                if game_idx < cur_max:
                     pause = random.uniform(6.0, 16.0)
                     DASHBOARD.update(status=f"Sonraki maç için bekleniyor ({pause:.0f}s)...", status_tone="")
                     log(f"[*] Sonraki maç öncesi {pause:.1f}s bekleniyor...")
-                    time.sleep(pause)
-            DASHBOARD.update(status="Tüm maçlar tamamlandı", status_tone="win")
+                    wait_end = time.time() + pause
+                    while time.time() < wait_end:
+                        if DASHBOARD.is_stop_requested():
+                            break
+                        if game_idx >= int(DASHBOARD.get_config("max_games", MAX_GAMES)):
+                            log("[*] Maç hedefi azaltıldı, sonraki maça geçilmiyor.")
+                            break
+                        time.sleep(0.4)
+            if DASHBOARD.is_stop_requested():
+                DASHBOARD.update(status="Panelden durduruldu", status_tone="draw")
+            else:
+                DASHBOARD.update(status="Tüm maçlar tamamlandı", status_tone="win")
         except Exception as exc:
             DASHBOARD.update(status=f"Hata: {exc}", status_tone="loss")
             log(f"[!] Hata oluştu: {exc}")
