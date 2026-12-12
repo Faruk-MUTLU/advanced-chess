@@ -180,14 +180,14 @@ jobs:
 
       - name: Botu sanal ekranda çalıştır
         env:
-          SITE: ${{ inputs.site }}
-          TIME_CONTROL: ${{ inputs.time_control }}
           CHESS_USERNAME: ${{ secrets.CHESS_USERNAME }}
           CHESS_PASSWORD: ${{ secrets.CHESS_PASSWORD }}
           CHESS_COOKIES: ${{ secrets.CHESS_COOKIES }}
           LICHESS_USERNAME: ${{ secrets.LICHESS_USERNAME }}
           LICHESS_PASSWORD: ${{ secrets.LICHESS_PASSWORD }}
           LICHESS_COOKIES: ${{ secrets.LICHESS_COOKIES }}
+          SITE: ${{ inputs.site }}
+          TIME_CONTROL: ${{ inputs.time_control }}
           STOCKFISH_PATH: ${{ github.workspace }}/bin/stockfish
           MAX_GAMES: ${{ inputs.max_games }}
           ACCURACY_PROFILE: ${{ inputs.accuracy_profile }}
@@ -196,37 +196,100 @@ jobs:
           LIVE_VIEW: ${{ inputs.live_view }}
         run: |
           set -e
+          PIDS=""
           cleanup() {
-            kill $(jobs -p) 2>/dev/null || true
+            exec 3>&- 2>/dev/null || true
+            exec 4>&- 2>/dev/null || true
+            for pid in $PIDS; do
+              kill "$pid" 2>/dev/null || true
+            done
           }
           trap cleanup EXIT
 
           Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb.log 2>&1 &
+          PIDS="$PIDS $!"
           export DISPLAY=:99
           sleep 2
 
+          verify_tunnel() {
+            local url="$1"
+            for _ in 1 2 3; do
+              if curl -fsS -L --max-time 6 "${url}/vnc.html" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
           if [ "$LIVE_VIEW" = "true" ]; then
             VNC_PASS=$(python3 -c "import secrets, string; print(''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))")
-            x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -viewonly -passwd "$VNC_PASS" >/tmp/x11vnc.log 2>&1 &
-            websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 >/tmp/websockify.log 2>&1 &
+            x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -viewonly -noxdamage -passwd "$VNC_PASS" >/tmp/x11vnc.log 2>&1 &
+            PIDS="$PIDS $!"
             sleep 1
 
-            ./bin/cloudflared tunnel --protocol http2 --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
-            TUNNEL_URL=""
-            for i in $(seq 1 15); do
-              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
-              if [ -n "$TUNNEL_URL" ]; then
+            websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 >/tmp/websockify.log 2>&1 &
+            PIDS="$PIDS $!"
+            for _ in 1 2 3 4 5; do
+              if curl -fsS --max-time 2 http://127.0.0.1:6080/vnc.html >/dev/null 2>&1; then
                 break
               fi
               sleep 1
             done
 
+            TUNNEL_URL=""
+
+            # 1. Yöntem: Cloudflare Quick Tunnel (otomatik protokol)
+            ./bin/cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
+            CF_PID=$!
+            PIDS="$PIDS $CF_PID"
+            for _ in $(seq 1 18); do
+              CAND=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$CAND" ]; then
+                if verify_tunnel "$CAND"; then
+                  TUNNEL_URL="$CAND"
+                else
+                  kill "$CF_PID" 2>/dev/null || true
+                fi
+                break
+              fi
+              sleep 1
+            done
+
+            # 2. Yedek: localhost.run (kopmayı önleyen açık FIFO kanalıyla)
             if [ -z "$TUNNEL_URL" ]; then
-              echo "[*] Cloudflare tüneli yanıt vermedi, yedek tünel (localhost.run) deneniyor..."
-              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 80:127.0.0.1:6080 nokey@localhost.run </dev/null >/tmp/lhr.log 2>&1 &
-              for i in $(seq 1 15); do
-                TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
-                if [ -n "$TUNNEL_URL" ]; then
+              echo "[*] Cloudflare tüneli kullanılamadı, localhost.run deneniyor..."
+              mkfifo /tmp/lhr_in
+              exec 3<>/tmp/lhr_in
+              ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 80:127.0.0.1:6080 nokey@localhost.run <&3 >/tmp/lhr.log 2>&1 &
+              LHR_PID=$!
+              PIDS="$PIDS $LHR_PID"
+              for _ in $(seq 1 15); do
+                CAND=$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
+                if [ -n "$CAND" ]; then
+                  if verify_tunnel "$CAND"; then
+                    TUNNEL_URL="$CAND"
+                  else
+                    kill "$LHR_PID" 2>/dev/null || true
+                  fi
+                  break
+                fi
+                sleep 1
+              done
+            fi
+
+            # 3. Yedek: Pinggy (443 portu üzerinden)
+            if [ -z "$TUNNEL_URL" ]; then
+              echo "[*] localhost.run yanıt vermedi, Pinggy deneniyor..."
+              mkfifo /tmp/pinggy_in
+              exec 4<>/tmp/pinggy_in
+              ssh -T -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 0:127.0.0.1:6080 a.pinggy.io <&4 >/tmp/pinggy.log 2>&1 &
+              PNG_PID=$!
+              PIDS="$PIDS $PNG_PID"
+              for _ in $(seq 1 15); do
+                CAND=$(grep -oE 'https://[a-zA-Z0-9.-]+\.pinggy\.link' /tmp/pinggy.log | head -n 1 || true)
+                if [ -n "$CAND" ]; then
+                  TUNNEL_URL="$CAND"
                   break
                 fi
                 sleep 1
@@ -235,7 +298,8 @@ jobs:
 
             if [ -n "$TUNNEL_URL" ]; then
               echo "================================================================"
-              echo "CANLI EKRAN LINKI: ${TUNNEL_URL}/vnc.html?autoconnect=true&resize=scale"
+              echo "CANLI EKRAN LINKI: ${TUNNEL_URL}/vnc.html?autoconnect=true&resize=scale&path=websockify"
+              echo "HAFIF LINK (MOBIL): ${TUNNEL_URL}/vnc_lite.html?scale=true&path=websockify"
               echo "VNC SIFRESI      : ${VNC_PASS}"
               echo "================================================================"
             else
