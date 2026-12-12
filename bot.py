@@ -618,7 +618,6 @@ def log(msg: str):
 # ===================== OYUN SONU ANALİZİ (TERK / SÜRE / İPTAL / MAT) =====================
 
 def normalize_tr(text: str) -> str:
-    """Türkçe büyük/küçük İ-ı sorununu gidererek güvenli arama metni üretir."""
     return (
         (text or "")
         .replace("İ", "i")
@@ -631,10 +630,6 @@ def normalize_tr(text: str) -> str:
 def parse_game_over_details(
     raw_info: dict, my_color: chess.Color | None, board: chess.Board | None = None
 ) -> dict:
-    """
-    Arayüz metinlerinden (her dilde) ve tahta durumundan maç sonucunu ve sebebini çıkarır.
-    Dönüş: {"outcome": "Kazandın"|"Kaybettin"|"Berabere"|"İptal"|"Bitti", "reason": "...", "tone": "..."}
-    """
     title = raw_info.get("title", "")
     subtitle = raw_info.get("subtitle", "")
     result = raw_info.get("result", "")
@@ -644,7 +639,6 @@ def parse_game_over_details(
     outcome = "Bitti"
     winner_color: chess.Color | None = None
 
-    # 1) Sonuç (Kazandın / Kaybettin / Berabere / İptal)
     if any(k in combined for k in ("abort", "iptal", "abgebrochen", "annul", "cancelad", "отменен")):
         outcome = "İptal"
     elif (
@@ -681,14 +675,12 @@ def parse_game_over_details(
         if winner_color is not None and my_color is not None:
             outcome = "Kazandın" if winner_color == my_color else "Kaybettin"
 
-    # Tahta kesin bitiş gösteriyorsa eksik sonucu tamamla
     if outcome == "Bitti" and board is not None and board.is_game_over():
         if board.is_checkmate() and my_color is not None:
             outcome = "Kazandın" if board.turn != my_color else "Kaybettin"
         else:
             outcome = "Berabere"
 
-    # 2) Bitiş sebebi
     if outcome == "İptal":
         reason = "Oyun iptal edildi"
     elif any(k in combined for k in ("abandon", "left the game", "oyunu birakt", "ayrildi", "baglanti", "verlassen", "quitte", "desconect", "покинул")):
@@ -911,7 +903,6 @@ def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None
 # ===================== POP-UP VE YARDIMCI FONKSİYONLAR =====================
 
 def dismiss_popups_and_banners(page, is_game_over_fn=None):
-    """Sayfa içi duyuru çubuğu, çerez banner'ı ve pop-up pencerelerini kapatır."""
     if is_game_over_fn is not None:
         try:
             if is_game_over_fn():
@@ -1039,7 +1030,7 @@ def apply_raw_cookies(context, raw_cookies: list, default_domain: str) -> bool:
     return True
 
 
-# ===================== SİTE ADAPTÖRLERİ =====================
+# ===================== SİTE ADAPTÖRLERİ (ORTAK CLOUDFLARE DESTEKLİ) =====================
 
 class BaseSiteAdapter:
     site_name = "base"
@@ -1051,6 +1042,172 @@ class BaseSiteAdapter:
         self.context = context
         self.page = page
         self.mouse = mouse
+
+    # ---- Ortak Cloudflare / Turnstile Yönetimi ----
+
+    def is_cf_interstitial(self) -> bool:
+        return bool(safe_evaluate(self.page, """
+        () => {
+            if (document.querySelector('#challenge-running, #challenge-stage, .cf-browser-verification, #cf-wrapper')) {
+                return true;
+            }
+            const t = (document.title || '').toLowerCase();
+            if (t.includes('just a moment') || t.includes('attention required') || t.includes('security verification')) {
+                return true;
+            }
+            const body = (document.body ? document.body.innerText : '').toLowerCase();
+            return body.includes('performing security verification') ||
+                   (body.includes('verify you are human') && body.includes('cloudflare'));
+        }
+        """, default=False))
+
+    def is_turnstile_solved(self) -> bool:
+        return bool(safe_evaluate(self.page, """
+        () => {
+            const inputs = document.querySelectorAll('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
+            for (const inp of inputs) {
+                if (inp.value && inp.value.trim().length > 10) return true;
+            }
+            return false;
+        }
+        """, default=False))
+
+    def has_turnstile_widget(self) -> bool:
+        if self.is_cf_interstitial():
+            return True
+        for sel in [
+            "iframe[src*='challenges.cloudflare.com']",
+            "iframe[src*='turnstile']",
+            "iframe[title*='Cloudflare']",
+            ".cf-turnstile",
+            "[id*='turnstile']",
+            "#challenge-stage"
+        ]:
+            try:
+                if self.page.locator(sel).first.is_visible(timeout=350):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def find_turnstile_box(self) -> dict | None:
+        for sel in [
+            "iframe[src*='challenges.cloudflare.com']",
+            "iframe[src*='turnstile']",
+            "iframe[title*='Cloudflare']",
+            "iframe[title*='human']",
+            ".cf-turnstile",
+            "[id*='turnstile']",
+            "[data-sitekey]",
+            "#challenge-stage"
+        ]:
+            try:
+                el = self.page.locator(sel).first
+                if el.is_visible(timeout=500):
+                    b = el.bounding_box()
+                    if b and 40 < b["width"] < 650 and 20 < b["height"] < 220:
+                        return b
+            except Exception:
+                pass
+
+        return safe_evaluate(self.page, """
+        () => {
+            // 1) cf-turnstile-response input'unun kapsayıcı kutusunu bul
+            const inp = document.querySelector('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
+            if (inp) {
+                let el = inp.parentElement;
+                for (let i = 0; i < 5 && el; i++) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 200 && r.width <= 460 && r.height >= 45 && r.height <= 120) {
+                        return { x: r.left, y: r.top, width: r.width, height: r.height };
+                    }
+                    el = el.parentElement;
+                }
+            }
+
+            // 2) Standart Turnstile boyutlarına (~300x65) sahip iframe/div tara
+            for (const el of document.querySelectorAll('iframe, div')) {
+                const r = el.getBoundingClientRect();
+                if (r.width >= 240 && r.width <= 360 && r.height >= 55 && r.height <= 95 && r.top > 80) {
+                    const idCls = ((el.id || '') + ' ' + (el.className || '')).toLowerCase();
+                    if (el.tagName === 'IFRAME' || el.shadowRoot || idCls.includes('turnstile') || idCls.includes('challenge') || idCls.includes('cf-')) {
+                        return { x: r.left, y: r.top, width: r.width, height: r.height };
+                    }
+                }
+            }
+
+            // 3) Kapalı Shadow DOM yedeği: tam sayfa Cloudflare açıklama metninin hemen altı
+            for (const el of document.querySelectorAll('p, div, span')) {
+                const txt = (el.innerText || '').trim().toLowerCase();
+                if (txt.includes('verifies you are not a bot') && el.children.length === 0) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 120 && r.height > 10 && r.height < 120) {
+                        return { x: r.left, y: r.bottom + 24, width: 300, height: 65 };
+                    }
+                }
+            }
+            return null;
+        }
+        """, default=None)
+
+    def click_turnstile(self, login_btn=None) -> bool:
+        if not self.is_cf_interstitial() and self.is_turnstile_solved():
+            return True
+        if not self.has_turnstile_widget():
+            return False
+
+        for attempt in range(4):
+            if not self.is_cf_interstitial() and self.is_turnstile_solved():
+                return True
+
+            box = self.find_turnstile_box()
+            if box:
+                cx = box["x"] + random.uniform(24, 34)
+                cy = box["y"] + (box["height"] / 2.0) + random.uniform(-3, 3)
+            elif login_btn is not None:
+                try:
+                    bb = login_btn.bounding_box()
+                except Exception:
+                    bb = None
+                if not bb:
+                    return False
+                cx = bb["x"] + random.uniform(26, 36)
+                cy = bb["y"] + bb["height"] + random.uniform(44, 52)
+            else:
+                return False
+
+            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4)...")
+            try:
+                self.mouse.click_at(cx, cy)
+            except Exception:
+                time.sleep(1.5)
+                continue
+
+            for _ in range(9):
+                time.sleep(0.9)
+                if not self.is_cf_interstitial() and (self.is_turnstile_solved() or not self.has_turnstile_widget()):
+                    return True
+
+        return (not self.is_cf_interstitial()) and self.is_turnstile_solved()
+
+    def pass_cf_if_needed(self):
+        for attempt in range(6):
+            if not self.is_cf_interstitial():
+                return
+            DASHBOARD.update(status=f"{self.site_name} güvenlik doğrulaması geçiliyor...", status_tone="")
+            log(f"[*] Tam sayfa Cloudflare algılandı ({attempt + 1}/6)...")
+            time.sleep(2.5)
+            if not self.is_cf_interstitial():
+                return
+            self.click_turnstile()
+            for _ in range(8):
+                time.sleep(1.0)
+                if not self.is_cf_interstitial():
+                    log("[+] Cloudflare doğrulaması geçildi.")
+                    time.sleep(1.5)
+                    return
+
+    # ---- Oturum Yönetimi ----
 
     def save_session(self):
         try:
@@ -1116,7 +1273,6 @@ class BaseSiteAdapter:
         raise NotImplementedError
 
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
-        """Dönüş: (my_sec, opp_sec, my_str, opp_str)"""
         return None, None, "--:--", "--:--"
 
     def get_raw_game_over(self) -> dict:
@@ -1133,7 +1289,6 @@ class BaseSiteAdapter:
         return bool(raw and raw.get("isOver"))
 
     def check_claim_victory(self):
-        """Rakip bağlantısı koptuğunda galibiyet talep butonu varsa tıklar (alt sınıflarda)."""
         return
 
     def handle_promotion(self, promotion: str | None, is_black: bool, x2: float, y2: float):
@@ -1188,108 +1343,6 @@ class ChessComAdapter(BaseSiteAdapter):
         self.username = os.getenv("CHESS_USERNAME")
         self.password = os.getenv("CHESS_PASSWORD")
         self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
-
-    def is_cf_interstitial(self) -> bool:
-        return bool(safe_evaluate(self.page, """
-        () => {
-            if (document.querySelector('#challenge-running, #challenge-stage, .cf-browser-verification, #cf-wrapper')) {
-                return true;
-            }
-            const t = (document.title || '').toLowerCase();
-            return t.includes('just a moment') || t.includes('attention required');
-        }
-        """, default=False))
-
-    def is_turnstile_solved(self) -> bool:
-        return bool(safe_evaluate(self.page, """
-        () => {
-            const inputs = document.querySelectorAll('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
-            for (const inp of inputs) {
-                if (inp.value && inp.value.trim().length > 10) return true;
-            }
-            return false;
-        }
-        """, default=False))
-
-    def has_turnstile_widget(self) -> bool:
-        for sel in [
-            "iframe[src*='challenges.cloudflare.com']",
-            "iframe[title*='Cloudflare']",
-            ".cf-turnstile",
-            "[id*='turnstile']",
-            "#challenge-stage"
-        ]:
-            try:
-                if self.page.locator(sel).first.is_visible(timeout=400):
-                    return True
-            except Exception:
-                pass
-        return False
-
-    def click_turnstile(self, login_btn=None) -> bool:
-        if self.is_turnstile_solved():
-            return True
-        if not self.has_turnstile_widget():
-            return False
-
-        for attempt in range(4):
-            if self.is_turnstile_solved():
-                return True
-            box = None
-            for sel in [
-                "iframe[src*='challenges.cloudflare.com']",
-                "iframe[title*='Cloudflare']",
-                ".cf-turnstile",
-                "[id*='turnstile']",
-                "[data-sitekey]"
-            ]:
-                try:
-                    el = self.page.locator(sel).first
-                    if el.is_visible(timeout=700):
-                        b = el.bounding_box()
-                        if b and b["width"] > 40 and b["height"] > 20:
-                            box = b
-                            break
-                except Exception:
-                    pass
-
-            if box:
-                cx = box["x"] + random.uniform(24, 34)
-                cy = box["y"] + (box["height"] / 2.0) + random.uniform(-3, 3)
-            elif login_btn is not None:
-                try:
-                    bb = login_btn.bounding_box()
-                except Exception:
-                    bb = None
-                if not bb:
-                    return False
-                cx = bb["x"] + random.uniform(26, 36)
-                cy = bb["y"] + bb["height"] + random.uniform(44, 52)
-            else:
-                return False
-
-            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4)...")
-            try:
-                self.mouse.click_at(cx, cy)
-            except Exception:
-                time.sleep(1.5)
-                continue
-
-            for _ in range(8):
-                time.sleep(0.8)
-                if self.is_turnstile_solved() or not self.has_turnstile_widget():
-                    return True
-
-        return self.is_turnstile_solved()
-
-    def pass_cf_if_needed(self):
-        for attempt in range(6):
-            if not self.is_cf_interstitial():
-                return
-            log(f"[*] Tam sayfa Cloudflare bekleniyor ({attempt + 1}/6)...")
-            time.sleep(3)
-            self.click_turnstile()
-            time.sleep(3)
 
     def is_logged_in_dom(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -1362,6 +1415,7 @@ class ChessComAdapter(BaseSiteAdapter):
 
         for attempt in range(1, 4):
             log(f"[*] Chess.com giriş denemesi {attempt}/3...")
+            self.pass_cf_if_needed()
             self.ensure_credentials()
             login_btn = find_first_visible(self.page, [
                 "#login", "button[type='submit']", "button[data-cy='login']", "form button[class*='primary']"
@@ -1687,9 +1741,23 @@ class LichessAdapter(BaseSiteAdapter):
         """, default=False))
 
     def verify_cookie_session(self) -> bool:
-        self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=30000)
-        time.sleep(2.0)
+        self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
+        time.sleep(2.5)
+        self.pass_cf_if_needed()
         return self.is_logged_in_dom()
+
+    def ensure_credentials(self):
+        user_inp = find_first_visible(self.page, ["input[name='username']", "#form3-username"])
+        if not (user_inp.input_value(timeout=2000) or "").strip():
+            user_inp.click()
+            user_inp.fill("")
+            user_inp.type(self.username, delay=random.randint(45, 95))
+
+        pass_inp = find_first_visible(self.page, ["input[name='password']", "#form3-password"])
+        if not (pass_inp.input_value(timeout=2000) or ""):
+            pass_inp.click()
+            pass_inp.fill("")
+            pass_inp.type(self.password, delay=random.randint(45, 95))
 
     def login(self):
         DASHBOARD.update(status="Lichess oturumu açılıyor...", status_tone="")
@@ -1700,34 +1768,43 @@ class LichessAdapter(BaseSiteAdapter):
             return
 
         log("[*] Lichess.org giriş sayfasına gidiliyor...")
-        self.page.goto("https://lichess.org/login", wait_until="domcontentloaded", timeout=35000)
-        time.sleep(2.0)
+        self.page.goto("https://lichess.org/login", wait_until="domcontentloaded", timeout=40000)
+        time.sleep(2.5)
+        self.pass_cf_if_needed()
         dismiss_popups_and_banners(self.page, self.is_game_over)
         if self.is_logged_in_dom():
             self.save_session()
             return
 
-        user_inp = find_first_visible(self.page, ["input[name='username']", "#form3-username"])
-        user_inp.click()
-        user_inp.fill("")
-        user_inp.type(self.username, delay=random.randint(45, 95))
-
-        pass_inp = find_first_visible(self.page, ["input[name='password']", "#form3-password"])
-        pass_inp.click()
-        pass_inp.fill("")
-        pass_inp.type(self.password, delay=random.randint(45, 95))
-
-        time.sleep(random.uniform(0.4, 0.8))
-        find_first_visible(self.page, ["button.submit", "button[type='submit']"]).click()
-
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if "/login" not in self.page.url and self.is_logged_in_dom():
-                log(f"[+] Lichess girişi başarılı: {self.page.url}")
+        for attempt in range(1, 4):
+            log(f"[*] Lichess giriş denemesi {attempt}/3...")
+            self.pass_cf_if_needed()
+            if self.is_logged_in_dom():
                 self.save_session()
-                dismiss_popups_and_banners(self.page, self.is_game_over)
                 return
-            time.sleep(0.5)
+
+            self.ensure_credentials()
+            submit_btn = find_first_visible(self.page, ["button.submit", "button[type='submit']"])
+            time.sleep(1.0)
+            if self.has_turnstile_widget() and not self.is_turnstile_solved():
+                self.click_turnstile(login_btn=submit_btn)
+
+            self.ensure_credentials()
+            time.sleep(random.uniform(0.4, 0.8))
+            submit_btn.click()
+
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if self.is_cf_interstitial():
+                    self.pass_cf_if_needed()
+                if "/login" not in self.page.url and self.is_logged_in_dom():
+                    log(f"[+] Lichess girişi başarılı: {self.page.url}")
+                    self.save_session()
+                    dismiss_popups_and_banners(self.page, self.is_game_over)
+                    return
+                time.sleep(0.5)
+
+            time.sleep(2.0)
 
         self.page.screenshot(path="debug_login_error.png")
         raise RuntimeError("Lichess girişi tamamlanamadı.")
@@ -1735,8 +1812,9 @@ class LichessAdapter(BaseSiteAdapter):
     def start_new_game(self, prev_game_url: str = "") -> str:
         DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--")
         log(f"[*] Lichess yeni maç başlatılıyor ({TIME_CONTROL})...")
-        self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=30000)
+        self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
+        self.pass_cf_if_needed()
         dismiss_popups_and_banners(self.page, self.is_game_over)
 
         pool_btn = find_first_visible(self.page, [
@@ -1749,6 +1827,8 @@ class LichessAdapter(BaseSiteAdapter):
         log("[*] Rakip bekleniyor...")
         deadline = time.time() + 60
         while time.time() < deadline:
+            if self.is_cf_interstitial():
+                self.pass_cf_if_needed()
             cur = self.page.url
             if re.match(r"^https://lichess\.org/[A-Za-z0-9]{8,12}(?:/.*)?$", cur) and cur != prev_game_url:
                 try:
@@ -1832,7 +1912,6 @@ class LichessAdapter(BaseSiteAdapter):
         return my_sec, opp_sec, my_str, opp_str
 
     def check_claim_victory(self):
-        """Rakip bağlantısı koptuğunda Lichess 'Claim victory' butonunu çıkarırsa tıklar."""
         for sel in [
             ".claim-win button:first-child",
             ".rcontrols .claim-win button",
@@ -1911,16 +1990,13 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     DASHBOARD.update_board(board, orientation)
 
     def detect_any_game_over() -> dict | None:
-        # 1) Site arayüzünden kesin bitiş kontrolü (terk, süre, iptal, beraberlik, mat)
         ui_info = adapter.get_game_over_info(my_color=my_color, board=board)
         if ui_info:
             return ui_info
 
-        # 2) Satranç kurallarına göre tahta bitişi (mat, pat, yetersiz taş vb.)
         if board.is_game_over():
             return parse_game_over_details({}, my_color, board)
 
-        # 3) Yedek süre kontrolü: saat 4 sn boyunca 0:00 kalırsa süre bitişi say
         if len(board.move_stack) >= 2:
             now_ts = time.time()
             if zero_clock_since["opp"] is not None and (now_ts - zero_clock_since["opp"]) >= 4.0:
@@ -1987,7 +2063,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             remaining_clock, _, _ = update_clocks_and_zero_tracker()
             target_delay = compute_think_time(board, tag, remaining_clock)
 
-            # Düşünürken rakip terk eder / süre biterse beklemeden anında yakala
             aborted_mid_think = None
             while (time.time() - t0) < target_delay:
                 aborted_mid_think = detect_any_game_over()
