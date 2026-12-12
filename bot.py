@@ -387,7 +387,7 @@ poll();
 
 
 class LiveDashboard:
-    """Botun durumunu bellekte tutar; sabit link (Serveo/Cloudflare) veya yedek tünellerle yayınlar."""
+    """Botun durumunu bellekte tutar; otomatik yeniden bağlanan (watchdog) tünel ile yayınlar."""
 
     def __init__(self, port: int = 6080):
         self.port = port
@@ -402,8 +402,12 @@ class LiveDashboard:
             self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
 
         self.lock = threading.Lock()
+        self._tunnel_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
         self.tunnel_proc: subprocess.Popen | None = None
+        self.active_url: str = ""
+        self._watchdog_thread: threading.Thread | None = None
         self.state = {
             "site": SITE,
             "status": "Başlatılıyor...",
@@ -507,8 +511,19 @@ class LiveDashboard:
         dash = self
         html_bytes = DASHBOARD_HTML.replace("__TOKEN__", self.token).encode("utf-8")
 
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                try:
+                    self.request.settimeout(10.0)
+                except Exception:
+                    pass
 
             def log_message(self, fmt, *args):
                 return
@@ -520,17 +535,21 @@ class LiveDashboard:
                 return len(vals) > 0 and vals[0] == dash.token
 
             def _send(self, code: int, content_type: str, body: bytes):
-                self.send_response(code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "*")
-                self.send_header("Access-Control-Max-Age", "86400")
-                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "*")
+                    self.send_header("Access-Control-Max-Age", "86400")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    pass
 
             def do_OPTIONS(self):
                 self._send(204, "text/plain", b"")
@@ -555,56 +574,83 @@ class LiveDashboard:
 
                 self._send(200, "text/html; charset=utf-8", html_bytes)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.server = ReusableThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def _verify_tunnel(self, url: str, attempts: int = 8) -> bool:
-        ok_streak = 0
+    def _is_local_server_alive(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=3) as resp:
+                return b"ok" in resp.read()
+        except Exception:
+            return False
+
+    def _check_health_once(self, url: str, timeout_sec: int = 5) -> bool:
         req_headers = {"User-Agent": "Mozilla/5.0"}
         if "pinggy" in url:
             req_headers["X-Pinggy-No-Screen"] = "1"
+        try:
+            req = urllib.request.Request(
+                f"{url.rstrip('/')}/health",
+                headers=req_headers,
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                return resp.status == 200 and (b"ok" in resp.read())
+        except Exception:
+            return False
+
+    def _verify_tunnel(self, url: str, attempts: int = 8) -> bool:
+        ok_streak = 0
         for _ in range(attempts):
-            try:
-                req = urllib.request.Request(
-                    f"{url.rstrip('/')}/health",
-                    headers=req_headers,
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    if b"ok" in resp.read():
-                        ok_streak += 1
-                        if ok_streak >= 2:
-                            return True
-                        time.sleep(1.5)
-                        continue
-            except Exception:
-                ok_streak = 0
+            if self._stop_event.is_set():
+                return False
+            if self._check_health_once(url, timeout_sec=5):
+                ok_streak += 1
+                if ok_streak >= 2:
+                    return True
+                time.sleep(1.5)
+                continue
+            ok_streak = 0
             time.sleep(1.5)
         return False
+
+    def _kill_tunnel_proc(self):
+        proc = self.tunnel_proc
+        self.tunnel_proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _start_cloudflare_named_tunnel(self) -> str:
         if not CF_TUNNEL_TOKEN or not os.path.exists(CLOUDFLARED_PATH):
             return ""
         log_path = "/tmp/cf_named.log"
         try:
-            log_file = open(log_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                [
-                    CLOUDFLARED_PATH, "tunnel",
-                    "--no-autoupdate",
-                    "--protocol", "http2",
-                    "run", "--token", CF_TUNNEL_TOKEN,
-                ],
-                stdin=subprocess.PIPE,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
+            with open(log_path, "w", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(
+                    [
+                        CLOUDFLARED_PATH, "tunnel",
+                        "--no-autoupdate",
+                        "--protocol", "http2",
+                        "run", "--token", CF_TUNNEL_TOKEN,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
         except Exception as e:
             print(f"[!] Cloudflare sabit tünel başlatılamadı: {e}", flush=True)
             return ""
 
         ready = False
         for _ in range(14):
-            if proc.poll() is not None:
+            if proc.poll() is not None or self._stop_event.is_set():
                 break
             try:
                 with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -643,8 +689,9 @@ class LiveDashboard:
             "ssh", "-T",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveInterval=20",
             "-o", "ServerAliveCountMax=3",
+            "-o", "ExitOnForwardFailure=yes",
             "-o", "ConnectTimeout=10",
             "-R", f"{clean_sub}:80:127.0.0.1:{self.port}",
             "serveo.net",
@@ -662,19 +709,19 @@ class LiveDashboard:
 
     def _try_tunnel_cmd(self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True) -> str:
         try:
-            log_file = open(log_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
+            with open(log_path, "w", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
         except Exception:
             return ""
 
         url = ""
         for _ in range(wait_sec):
-            if proc.poll() is not None:
+            if proc.poll() is not None or self._stop_event.is_set():
                 break
             try:
                 with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -699,46 +746,52 @@ class LiveDashboard:
             pass
         return ""
 
-    def start(self):
-        if not LIVE_VIEW:
-            return
-        try:
-            self._start_http_server()
-        except Exception as e:
-            print(f"[!] Canlı panel başlatılamadı: {e}", flush=True)
-            return
+    def _open_best_tunnel(self) -> str:
+        """Mevcut en kararlı tüneli sırayla dener: Cloudflare Named -> Cloudflare Quick -> localhost.run -> Pinggy."""
+        self._kill_tunnel_proc()
 
         # 1) Öncelik: Cloudflare Sabit Tünel (kendi alan adınız varsa)
         url = self._start_cloudflare_named_tunnel()
-        if url == "CLOUDFLARE_NAMED_ACTIVE":
-            suffix = f"/?k={self.token}" if self.token else "/"
-            print("================================================================", flush=True)
-            print(f"SABIT CLOUDFLARE TUNELI AKTIF (Parametre: {suffix})", flush=True)
-            print("================================================================", flush=True)
-            return
+        if url:
+            return url
 
         # 2) Öncelik: Serveo (yalnızca GitHub Pages sabit paneli tanımlı değilse)
-        if not url and not (PANEL_REPO and PANEL_PAT):
+        if not (PANEL_REPO and PANEL_PAT):
             url = self._start_serveo_static_tunnel()
+            if url:
+                return url
 
-        # 3) Yedek: Geçici rastgele tüneller (sabit link tanımlı değilse)
-        if not url and os.path.exists(CLOUDFLARED_PATH):
-            url = self._try_tunnel_cmd(
-                [CLOUDFLARED_PATH, "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{self.port}", "--no-autoupdate"],
-                "/tmp/cf_panel.log",
-                r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
-                wait_sec=16,
-                verify=True,
-            )
+        # 3) Cloudflare Quick Tunnel (önce HTTP/2, olmazsa QUIC)
+        if os.path.exists(CLOUDFLARED_PATH):
+            for proto in ("http2", "quic"):
+                if self._stop_event.is_set():
+                    return ""
+                url = self._try_tunnel_cmd(
+                    [
+                        CLOUDFLARED_PATH, "tunnel",
+                        "--protocol", proto,
+                        "--url", f"http://127.0.0.1:{self.port}",
+                        "--no-autoupdate",
+                    ],
+                    f"/tmp/cf_panel_{proto}.log",
+                    r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
+                    wait_sec=16,
+                    verify=True,
+                )
+                if url:
+                    return url
 
-        if not url:
+        # 4) Yedek: localhost.run
+        if not self._stop_event.is_set():
             print("[*] Cloudflare tüneli yanıt vermedi, localhost.run deneniyor...", flush=True)
             url = self._try_tunnel_cmd(
                 [
                     "ssh", "-T",
                     "-o", "StrictHostKeyChecking=no",
                     "-o", "UserKnownHostsFile=/dev/null",
-                    "-o", "ServerAliveInterval=30",
+                    "-o", "ServerAliveInterval=20",
+                    "-o", "ServerAliveCountMax=3",
+                    "-o", "ExitOnForwardFailure=yes",
                     "-R", f"80:127.0.0.1:{self.port}",
                     "nokey@localhost.run",
                 ],
@@ -747,25 +800,103 @@ class LiveDashboard:
                 wait_sec=14,
                 verify=True,
             )
+            if url:
+                return url
 
-        if not url:
+        # 5) Yedek: Pinggy
+        if not self._stop_event.is_set():
             print("[*] localhost.run yanıt vermedi, Pinggy deneniyor...", flush=True)
             url = self._try_tunnel_cmd(
                 [
                     "ssh", "-T", "-p", "443",
                     "-o", "StrictHostKeyChecking=no",
                     "-o", "UserKnownHostsFile=/dev/null",
-                    "-o", "ServerAliveInterval=30",
+                    "-o", "ServerAliveInterval=20",
+                    "-o", "ServerAliveCountMax=3",
                     "-R", f"0:127.0.0.1:{self.port}",
                     "a.pinggy.io",
                 ],
                 "/tmp/pinggy_panel.log",
                 r"https://[a-zA-Z0-9.-]+\.pinggy\.link",
                 wait_sec=14,
-                verify=False,
+                verify=True,
             )
+            if url:
+                return url
 
-        if url:
+        return ""
+
+    def _tunnel_watchdog_loop(self):
+        """Maç boyunca tüneli 15 saniyede bir denetler; koparsa yeni tünel açıp live.json'u günceller."""
+        unhealthy_streak = 0
+        while not self._stop_event.wait(15.0):
+            if self._stop_event.is_set():
+                break
+
+            # Yerel HTTP sunucusu herhangi bir nedenle durduysa yeniden başlat
+            if not self._is_local_server_alive():
+                try:
+                    self._start_http_server()
+                    print("[*] Yerel panel sunucusu yeniden başlatıldı.", flush=True)
+                except Exception:
+                    pass
+
+            with self._tunnel_lock:
+                proc = self.tunnel_proc
+                cur_url = self.active_url
+
+            proc_dead = (proc is None) or (proc.poll() is not None)
+            if proc_dead:
+                unhealthy_streak = 2
+            elif cur_url and cur_url != "CLOUDFLARE_NAMED_ACTIVE":
+                if self._check_health_once(cur_url, timeout_sec=6):
+                    unhealthy_streak = 0
+                else:
+                    unhealthy_streak += 1
+                    print(f"[!] Tünel sağlık kontrolü başarısız ({unhealthy_streak}/2)...", flush=True)
+            else:
+                unhealthy_streak = 0
+
+            if unhealthy_streak >= 2 and not self._stop_event.is_set():
+                unhealthy_streak = 0
+                reason = "tünel işlemi kapandı" if proc_dead else "tünel yanıt vermiyor"
+                print(f"[!] Yayın kesintisi algılandı ({reason}), yeni tünel açılıyor...", flush=True)
+                self.add_log(f"[!] Yayın kesildi ({reason}), yeni tünel açılıyor...")
+                with self._tunnel_lock:
+                    new_url = self._open_best_tunnel()
+                    if new_url:
+                        self.active_url = new_url
+                        if new_url != "CLOUDFLARE_NAMED_ACTIVE":
+                            pages_url = self._publish_to_github_pages(new_url, online=True)
+                            print("================================================================", flush=True)
+                            print(f"YENI TUNEL ACILDI   : {self._format_public_link(new_url)}", flush=True)
+                            if pages_url:
+                                print(f"SABIT PANEL GUNCELLENDI: {self._format_public_link(pages_url)}", flush=True)
+                            print("================================================================", flush=True)
+                            self.add_log("[+] Yeni tünel açıldı ve sabit panel güncellendi.")
+                    else:
+                        print("[!] Yeni tünel açılamadı, 15 sn sonra tekrar denenecek.", flush=True)
+
+    def start(self):
+        if not LIVE_VIEW:
+            return
+        self._stop_event.clear()
+        try:
+            self._start_http_server()
+        except Exception as e:
+            print(f"[!] Canlı panel başlatılamadı: {e}", flush=True)
+            return
+
+        with self._tunnel_lock:
+            url = self._open_best_tunnel()
+            self.active_url = url
+
+        if url == "CLOUDFLARE_NAMED_ACTIVE":
+            suffix = f"/?k={self.token}" if self.token else "/"
+            print("================================================================", flush=True)
+            print(f"SABIT CLOUDFLARE TUNELI AKTIF (Parametre: {suffix})", flush=True)
+            print("================================================================", flush=True)
+        elif url:
             pages_url = self._publish_to_github_pages(url, online=True)
             print("================================================================", flush=True)
             if pages_url:
@@ -773,7 +904,11 @@ class LiveDashboard:
             print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
             print("================================================================", flush=True)
         else:
-            print("[!] Canlı panel linki oluşturulamadı, bot normal devam ediyor...", flush=True)
+            print("[!] Canlı panel linki oluşturulamadı, arka planda tekrar denenecek...", flush=True)
+
+        # Otomatik tünel kurtarma (watchdog) iş parçacığını başlat
+        self._watchdog_thread = threading.Thread(target=self._tunnel_watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
 
     def _publish_to_github_pages(self, tunnel_url: str, online: bool = True) -> str:
         """Aktif tünel adresini sabit GitHub Pages deposundaki live.json dosyasına yazar."""
@@ -843,22 +978,21 @@ class LiveDashboard:
         return f"https://{owner}.github.io/{repo_name}"
 
     def stop(self):
+        self._stop_event.set()
         if PANEL_REPO and PANEL_PAT:
             try:
                 self._publish_to_github_pages("", online=False)
             except Exception:
                 pass
-        if self.tunnel_proc is not None:
-            try:
-                self.tunnel_proc.terminate()
-            except Exception:
-                pass
+        with self._tunnel_lock:
+            self._kill_tunnel_proc()
+            self.active_url = ""
         if self.server is not None:
             try:
                 self.server.shutdown()
+                self.server.server_close()
             except Exception:
                 pass
-
 
 DASHBOARD = LiveDashboard()
 
@@ -1661,7 +1795,106 @@ class ChessComAdapter(BaseSiteAdapter):
         self.username = os.getenv("CHESS_USERNAME")
         self.password = os.getenv("CHESS_PASSWORD")
         self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
-        self._api_rating_cache: dict[str, str] = {}
+        self._api_rating_cache: dict[str, tuple[str, float]] = {}
+        self._ws_game_info: dict[str, str] = {}
+        self._callback_cache: dict[str, dict[str, str]] = {}
+        self._attach_network_sniffer()
+
+    def _extract_players_from_payload(self, obj, depth: int = 0):
+        """WebSocket veya HTTP JSON paketlerinden oyuncu adı ve Elo bilgilerini ayıklar."""
+        if depth > 6 or obj is None:
+            return
+        if isinstance(obj, list):
+            for item in obj[:15]:
+                self._extract_players_from_payload(item, depth + 1)
+            return
+        if not isinstance(obj, dict):
+            return
+
+        # 1) pgnHeaders biçimi (White, Black, WhiteElo, BlackElo)
+        hdr = obj.get("pgnHeaders") if isinstance(obj.get("pgnHeaders"), dict) else obj
+        if isinstance(hdr, dict) and ("WhiteElo" in hdr or "BlackElo" in hdr):
+            w_name = str(hdr.get("White") or "").strip()
+            b_name = str(hdr.get("Black") or "").strip()
+            w_elo = str(hdr.get("WhiteElo") or "").strip()
+            b_elo = str(hdr.get("BlackElo") or "").strip()
+            if w_name and w_name != "?":
+                self._ws_game_info["white_name"] = w_name
+            if b_name and b_name != "?":
+                self._ws_game_info["black_name"] = b_name
+            if re.match(r"^\d{3,4}\??$", w_elo):
+                self._ws_game_info["white_rating"] = w_elo
+            if re.match(r"^\d{3,4}\??$", b_elo):
+                self._ws_game_info["black_rating"] = b_elo
+
+        # 2) players listesi ([{uid/username, rating, color}, ...]) veya dict ({top/bottom/white/black})
+        players = obj.get("players")
+        if isinstance(players, list) and len(players) == 2 and all(isinstance(x, dict) for x in players):
+            for idx, pl in enumerate(players):
+                uname = str(pl.get("uid") or pl.get("username") or "").strip()
+                raw_r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
+                r_str = str(raw_r).strip() if raw_r is not None else ""
+                color_raw = str(pl.get("color") or "").strip().lower()
+                if color_raw in ("white", "w", "1") or (not color_raw and idx == 0):
+                    if uname:
+                        self._ws_game_info["white_name"] = uname
+                    if re.match(r"^\d{3,4}\??$", r_str):
+                        self._ws_game_info["white_rating"] = r_str
+                elif color_raw in ("black", "b", "2") or (not color_raw and idx == 1):
+                    if uname:
+                        self._ws_game_info["black_name"] = uname
+                    if re.match(r"^\d{3,4}\??$", r_str):
+                        self._ws_game_info["black_rating"] = r_str
+        elif isinstance(players, dict):
+            for key, prefix in (("white", "white"), ("black", "black"), ("top", "top"), ("bottom", "bottom")):
+                pl = players.get(key)
+                if isinstance(pl, dict):
+                    uname = str(pl.get("username") or pl.get("uid") or "").strip()
+                    raw_r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
+                    r_str = str(raw_r).strip() if raw_r is not None else ""
+                    if uname:
+                        self._ws_game_info[f"{prefix}_name"] = uname
+                    if re.match(r"^\d{3,4}\??$", r_str):
+                        self._ws_game_info[f"{prefix}_rating"] = r_str
+
+        for k in ("data", "game", "body", "message"):
+            if k in obj and isinstance(obj[k], (dict, list)):
+                self._extract_players_from_payload(obj[k], depth + 1)
+
+    def _attach_network_sniffer(self):
+        """Chess.com canlı WebSocket ve callback JSON yanıtlarından oyuncu/Elo bilgisini pasif olarak yakalar."""
+        def on_ws(ws):
+            def on_frame(payload):
+                try:
+                    txt = payload if isinstance(payload, str) else ""
+                    if not txt or len(txt) > 250000:
+                        return
+                    if ("rating" not in txt) and ("WhiteElo" not in txt) and ("players" not in txt):
+                        return
+                    data = json.loads(txt)
+                    self._extract_players_from_payload(data)
+                except Exception:
+                    pass
+            try:
+                ws.on("framereceived", on_frame)
+            except Exception:
+                pass
+
+        def on_response(resp):
+            try:
+                url = resp.url or ""
+                if ("/callback/live/game/" in url or "/callback/daily/game/" in url or "/service/battle/games/" in url):
+                    if resp.status == 200:
+                        data = resp.json()
+                        self._extract_players_from_payload(data)
+            except Exception:
+                pass
+
+        try:
+            self.page.on("websocket", on_ws)
+            self.page.on("response", on_response)
+        except Exception:
+            pass
 
     def is_logged_in_dom(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -1923,7 +2156,7 @@ class ChessComAdapter(BaseSiteAdapter):
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
             cur = self.page.url
-            if "/game/live/" in cur and cur != prev_game_url and not self.is_game_over():
+            if ("/game/live/" in cur or re.search(r"/game/\d+", cur)) and cur != prev_game_url and not self.is_game_over():
                 return True
 
             if self.find_green_sidebar_button_box():
@@ -1945,6 +2178,8 @@ class ChessComAdapter(BaseSiteAdapter):
         return False
 
     def start_new_game(self, prev_game_url: str = "") -> str:
+        self._ws_game_info = {}
+        self._callback_cache = {}
         DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log("[*] Chess.com yeni maç başlatılıyor...")
         self.load_play_page_reliably("https://www.chess.com/play/online")
@@ -2082,39 +2317,142 @@ class ChessComAdapter(BaseSiteAdapter):
         opp_sec, opp_str = parse_clock_text(res[1])
         return my_sec, opp_sec, my_str, opp_str
 
-    def _fetch_chesscom_api_rating(self, username: str) -> str:
-        """DOM'da Elo görünmezse Chess.com herkese açık istatistik API'sinden puanı çeker (önbellekli)."""
-        uname = (username or "").strip().lower()
-        if not uname or " " in uname or uname in ("opponent", "rakip", "guest", "anonymous"):
+    def _clean_username(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
             return ""
-        if uname in self._api_rating_cache:
-            return self._api_rating_cache[uname]
+        # Parantez içi elo, ülke kodu veya yeni satır varsa temizle
+        s = s.splitlines()[0].strip()
+        s = re.sub(r"\(\s*\d{3,4}\??\s*\)", "", s).strip()
+        # Geçerli Chess.com kullanıcı adı karakterlerini al
+        tokens = [t for t in s.split() if t.upper() not in ("GM", "IM", "FM", "CM", "NM", "WGM", "WIM", "WFM", "WCM", "WNM", "BOT")]
+        return tokens[0].strip() if tokens else s
 
-        self._api_rating_cache[uname] = ""
+    def _fetch_chesscom_game_callback(self) -> dict[str, str]:
+        """Tarayıcı oturumu içinden Chess.com'un /callback/live/game/<id> JSON uç noktasını okur."""
+        cur_url = ""
+        try:
+            cur_url = self.page.url or ""
+        except Exception:
+            return {}
+
+        m = re.search(r"/game/(?:live/|daily/)?(\d+)", cur_url)
+        if not m:
+            return {}
+        game_id = m.group(1)
+        if game_id in self._callback_cache:
+            return self._callback_cache[game_id]
+
+        raw = safe_evaluate(self.page, f"""
+        async () => {{
+            const urls = [
+                '/callback/live/game/{game_id}',
+                '/callback/daily/game/{game_id}'
+            ];
+            for (const u of urls) {{
+                try {{
+                    const res = await fetch(u, {{ credentials: 'include' }});
+                    if (!res.ok) continue;
+                    const data = await res.json();
+                    if (data && (data.players || data.game)) return data;
+                }} catch (e) {{}}
+            }}
+            return null;
+        }}
+        """, default=None)
+
+        out: dict[str, str] = {}
+        if isinstance(raw, dict):
+            self._extract_players_from_payload(raw)
+            players = raw.get("players")
+            if isinstance(players, dict):
+                for key in ("top", "bottom"):
+                    pl = players.get(key)
+                    if isinstance(pl, dict):
+                        u = str(pl.get("username") or pl.get("uid") or "").strip()
+                        r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
+                        r_s = str(r).strip() if r is not None else ""
+                        if u:
+                            out[f"{key}_name"] = u
+                        if re.match(r"^\d{3,4}\??$", r_s):
+                            out[f"{key}_rating"] = r_s
+            hdr = (raw.get("game") or {}).get("pgnHeaders") if isinstance(raw.get("game"), dict) else None
+            if isinstance(hdr, dict):
+                for hk, ok in (("White", "white_name"), ("Black", "black_name"), ("WhiteElo", "white_rating"), ("BlackElo", "black_rating")):
+                    val = str(hdr.get(hk) or "").strip()
+                    if val and val != "?":
+                        if ok.endswith("_rating") and not re.match(r"^\d{3,4}\??$", val):
+                            continue
+                        out[ok] = val
+
+            if out:
+                self._callback_cache[game_id] = out
+        return out
+
+    def _fetch_chesscom_api_rating(self, username: str) -> str:
+        """DOM/Callback'te Elo yoksa Chess.com istatistik API'sinden puanı çeker (başarısız olursa 15 sn sonra tekrar dener)."""
+        uname = self._clean_username(username).lower()
+        if not uname or not re.match(r"^[a-z0-9_-]{2,35}$", uname) or uname in ("opponent", "rakip", "guest", "anonymous"):
+            return ""
+
+        now = time.time()
+        cached = self._api_rating_cache.get(uname)
+        if cached:
+            val, ts = cached
+            if val:
+                return val
+            if (now - ts) < 15.0:
+                return ""
+
+        base_min = 10
+        m_tc = re.match(r"^\s*(\d+)", TIME_CONTROL)
+        if m_tc:
+            base_min = int(m_tc.group(1))
+        if base_min < 3:
+            order = ("chess_bullet", "chess_blitz", "chess_rapid")
+        elif base_min < 10:
+            order = ("chess_blitz", "chess_rapid", "chess_bullet")
+        else:
+            order = ("chess_rapid", "chess_blitz", "chess_bullet")
+
+        data = None
+        # 1) Python urllib ile dene
         try:
             url = f"https://api.chess.com/pub/player/{uname}/stats"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (ChessBotPanel)"})
-            with urllib.request.urlopen(req, timeout=4) as resp:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                    "Accept": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            data = None
 
-            base_min = 10
-            m_tc = re.match(r"^\s*(\d+)", TIME_CONTROL)
-            if m_tc:
-                base_min = int(m_tc.group(1))
-            if base_min < 3:
-                order = ("chess_bullet", "chess_blitz", "chess_rapid")
-            elif base_min < 10:
-                order = ("chess_blitz", "chess_rapid", "chess_bullet")
-            else:
-                order = ("chess_rapid", "chess_blitz", "chess_bullet")
+        # 2) Yedek: tarayıcı içinden doğrudan fetch
+        if not isinstance(data, dict):
+            data = safe_evaluate(self.page, f"""
+            async () => {{
+                try {{
+                    const r = await fetch('https://api.chess.com/pub/player/{uname}/stats');
+                    if (!r.ok) return null;
+                    return await r.json();
+                }} catch (e) {{
+                    return null;
+                }}
+            }}
+            """, default=None)
 
+        if isinstance(data, dict):
             for key in order:
                 rating_val = ((data.get(key) or {}).get("last") or {}).get("rating")
                 if isinstance(rating_val, int) and 100 <= rating_val <= 4000:
-                    self._api_rating_cache[uname] = str(rating_val)
+                    self._api_rating_cache[uname] = (str(rating_val), now)
                     return str(rating_val)
-        except Exception:
-            pass
+
+        self._api_rating_cache[uname] = ("", now)
         return ""
 
     def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
@@ -2138,9 +2476,11 @@ class ChessComAdapter(BaseSiteAdapter):
                     if (!node || node.nodeType !== 1) continue;
                     out.push(node);
                     if (node.shadowRoot) {
-                        for (const ch of node.shadowRoot.children) stack.push(ch);
+                        const kids = node.shadowRoot.children;
+                        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
                     }
-                    for (const ch of node.children) stack.push(ch);
+                    const kids = node.children;
+                    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
                 }
                 return out;
             };
@@ -2164,13 +2504,11 @@ class ChessComAdapter(BaseSiteAdapter):
                 if (!txt) return '';
                 let cleaned = txt;
                 if (username) cleaned = cleaned.split(username).join(' ');
-                // 1) Öncelik: Chess.com parantezli Elo biçimi "(1234)"
                 const paren = cleaned.match(/\(\s*(\d{3,4}\??)\s*\)/);
                 if (paren) {
                     const n = parseInt(paren[1], 10);
                     if (n >= 100 && n <= 4000) return paren[1];
                 }
-                // 2) Yedek: saat (10:00) ve puan değişimi (+8/-7) dışındaki 3-4 haneli sayı
                 const stripped = cleaned
                     .replace(/\d+:\d+(?:\.\d+)?/g, ' ')
                     .replace(/[+-]\s*\d+/g, ' ');
@@ -2211,8 +2549,49 @@ class ChessComAdapter(BaseSiteAdapter):
                 return parts.join(' ');
             };
 
+            const extractFromVue = (root) => {
+                const found = { name: '', rating: '' };
+                if (!root) return found;
+                const nodes = collectAll(root).slice(0, 60);
+                for (const el of nodes) {
+                    try {
+                        const inst = el.__vueParentComponent;
+                        const p = inst && inst.props ? inst.props : null;
+                        if (p && typeof p === 'object') {
+                            if (!found.rating && p.rating !== undefined) found.rating = cleanElo(p.rating);
+                            if (!found.rating && p.elo !== undefined) found.rating = cleanElo(p.elo);
+                            if (!found.name && typeof p.username === 'string' && p.username.trim()) found.name = p.username.trim();
+                            for (const subKey of ['user', 'player']) {
+                                const sub = p[subKey];
+                                if (sub && typeof sub === 'object') {
+                                    if (!found.rating && sub.rating !== undefined) found.rating = cleanElo(sub.rating);
+                                    if (!found.name && typeof sub.username === 'string' && sub.username.trim()) found.name = sub.username.trim();
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    if (found.name && found.rating) break;
+                }
+                return found;
+            };
+
             const readPlayer = (root) => {
                 if (!root) return { name: '', rating: '' };
+                const nodes = collectAll(root);
+                let name = '';
+
+                // 1) En temiz kullanıcı adı kaynağı: /member/<username> bağlantısı
+                for (const el of nodes) {
+                    if (el.tagName === 'A' && el.getAttribute) {
+                        const href = el.getAttribute('href') || '';
+                        const mm = href.match(/\/member\/([A-Za-z0-9_-]{2,40})/);
+                        if (mm) {
+                            name = mm[1];
+                            break;
+                        }
+                    }
+                }
+
                 const nameHit = queryDeepFirst(root, [
                     '[data-test-element="user-tagline-username"]',
                     '[data-cy="user-tagline-username"]',
@@ -2223,7 +2602,9 @@ class ChessComAdapter(BaseSiteAdapter):
                     'a[href*="/member/"]',
                     '[class*="username"]'
                 ]);
-                let name = nameHit ? nameHit.txt.split('\n')[0].trim() : '';
+                if (!name && nameHit) {
+                    name = nameHit.txt.split('\n')[0].trim();
+                }
 
                 let rating = '';
                 const ratingHit = queryDeepFirst(root, [
@@ -2240,14 +2621,14 @@ class ChessComAdapter(BaseSiteAdapter):
                     'cc-user-rating',
                     '[class*="user-rating"]',
                     '[class*="tagline-rating"]',
-                    '[class*="player-rating"]'
+                    '[class*="player-rating"]',
+                    '[class*="rating"]'
                 ]);
                 if (ratingHit) {
                     const m = ratingHit.txt.match(/(\d{3,4}\??)/);
                     if (m) rating = cleanElo(m[1]);
                 }
 
-                // Tagline bloğu veya kullanıcı adının üst kapsayıcısından "(1234)" oku
                 if (!rating) {
                     const tagline = root.querySelector(
                         '.user-tagline-component, .player-tagline, .cc-user-block-component, .player-row-username, [class*="tagline"]'
@@ -2266,46 +2647,60 @@ class ChessComAdapter(BaseSiteAdapter):
                     rating = extractEloFromText(textExcludingNoise(root), name);
                 }
 
+                // Vue 3 bileşen props yedeği
+                if (!name || !rating) {
+                    const vueInfo = extractFromVue(root);
+                    if (!name && vueInfo.name) name = vueInfo.name;
+                    if (!rating && vueInfo.rating) rating = vueInfo.rating;
+                }
+
                 if (rating && name.includes('(' + rating + ')')) {
                     name = name.replace('(' + rating + ')', '').trim();
                 }
                 return { name, rating };
             };
 
-            const pickFirst = (sels) => {
+            const pickVisible = (sels) => {
                 for (const s of sels) {
                     const el = document.querySelector(s);
-                    if (el) return el;
+                    if (el) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 40 && r.height > 10 && (el.innerText || el.textContent || '').trim()) {
+                            return el;
+                        }
+                    }
                 }
                 return null;
             };
 
-            let botRoot = pickFirst([
+            let botRoot = pickVisible([
                 '#board-layout-player-bottom',
                 '.board-layout-player-bottom',
-                '.board-layout-bottom',
+                '[data-test-element="player-bottom"]',
                 '.player-bottom',
-                '[data-cy="player-bottom"]'
+                '[data-cy="player-bottom"]',
+                '.board-layout-bottom'
             ]);
-            let topRoot = pickFirst([
+            let topRoot = pickVisible([
                 '#board-layout-player-top',
                 '.board-layout-player-top',
-                '.board-layout-top',
+                '[data-test-element="player-top"]',
                 '.player-top',
-                '[data-cy="player-top"]'
+                '[data-cy="player-top"]',
+                '.board-layout-top'
             ]);
 
-            // Eğer standart ID'ler bulunamadıysa tahtanın üstündeki ve altındaki oyuncu bileşenlerini konuma göre bul
+            // Tahtanın üstünde ve altında konuma göre oyuncu satırlarını bul
             if (!botRoot || !topRoot) {
                 const board = document.querySelector('wc-chess-board, chess-board');
                 if (board) {
                     const br = board.getBoundingClientRect();
                     const midY = br.top + br.height / 2.0;
                     const cands = Array.from(document.querySelectorAll(
-                        '.player-component, .player-row-wrapper, .player-tagline, .cc-user-block-component'
+                        '.player-component, .player-row-wrapper, .player-tagline, .cc-user-block-component, [class*="player-top"], [class*="player-bottom"]'
                     )).filter(el => {
                         const r = el.getBoundingClientRect();
-                        return r.width > 80 && r.height > 15 && r.left < br.right + 40;
+                        return r.width > 80 && r.height > 15 && r.height < 140 && r.left < br.right + 40;
                     });
                     for (const el of cands) {
                         const r = el.getBoundingClientRect();
@@ -2319,12 +2714,25 @@ class ChessComAdapter(BaseSiteAdapter):
             let me = readPlayer(botRoot);
             let opp = readPlayer(topRoot);
 
-            // Katman 2: Chess.com wc-chess-board game.getHeaders() üzerinden kesin WhiteElo/BlackElo yedeği
+            // Tahta bileşeninden (game.getHeaders) WhiteElo / BlackElo yedeği
             let hdr = null;
             try {
                 const b = document.querySelector('wc-chess-board, chess-board');
                 if (b && b.game && typeof b.game.getHeaders === 'function') {
                     hdr = b.game.getHeaders();
+                }
+            } catch (e) {}
+
+            // Sohbet / sistem mesajı yedeği: "UserA (1120) vs UserB (1105)"
+            let chatMatch = null;
+            try {
+                const chatArea = document.querySelector('.chat-room-component, .game-chat-component, .chat-scroll-area-component, [class*="chat"]');
+                if (chatArea) {
+                    const ctxt = (chatArea.innerText || '').slice(0, 1500);
+                    const m = ctxt.match(/([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)\s*vs\.?\s*([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)/i);
+                    if (m) {
+                        chatMatch = { p1: m[1], r1: m[2], p2: m[3], r2: m[4] };
+                    }
                 }
             } catch (e) {}
 
@@ -2338,7 +2746,8 @@ class ChessComAdapter(BaseSiteAdapter):
                     Black: hdr.Black || '',
                     WhiteElo: hdr.WhiteElo || '',
                     BlackElo: hdr.BlackElo || ''
-                } : null
+                } : null,
+                chatMatch
             };
         }
         """, default=None)
@@ -2348,16 +2757,18 @@ class ChessComAdapter(BaseSiteAdapter):
         opp_name = ""
         opp_rating = ""
 
+        # Katman 1: DOM + Shadow DOM + Vue props
         if isinstance(res, dict):
-            my_name = str(res.get("my_name") or "").strip()
+            my_name = self._clean_username(str(res.get("my_name") or ""))
             my_rating = str(res.get("my_rating") or "").strip()
-            opp_name = str(res.get("opp_name") or "").strip()
+            opp_name = self._clean_username(str(res.get("opp_name") or ""))
             opp_rating = str(res.get("opp_rating") or "").strip()
 
+            # Katman 2: board.game.getHeaders()
             hdr = res.get("headers")
             if isinstance(hdr, dict) and is_black is not None:
-                h_my_name = str(hdr.get("Black" if is_black else "White") or "").strip()
-                h_opp_name = str(hdr.get("White" if is_black else "Black") or "").strip()
+                h_my_name = self._clean_username(str(hdr.get("Black" if is_black else "White") or ""))
+                h_opp_name = self._clean_username(str(hdr.get("White" if is_black else "Black") or ""))
                 h_my_elo = str(hdr.get("BlackElo" if is_black else "WhiteElo") or "").strip()
                 h_opp_elo = str(hdr.get("WhiteElo" if is_black else "BlackElo") or "").strip()
                 if not my_name and h_my_name and h_my_name != "?":
@@ -2369,7 +2780,52 @@ class ChessComAdapter(BaseSiteAdapter):
                 if not opp_rating and re.match(r"^\d{3,4}\??$", h_opp_elo):
                     opp_rating = h_opp_elo
 
-        # Katman 3: DOM/Header yine de boş döndüyse Chess.com API'sinden (önbellekli) tamamla
+            # Katman 2b: Sohbet sistem mesajı (White (Elo) vs Black (Elo))
+            cm = res.get("chatMatch")
+            if isinstance(cm, dict) and is_black is not None:
+                c_my_n = cm.get("p2" if is_black else "p1", "")
+                c_my_r = cm.get("r2" if is_black else "r1", "")
+                c_op_n = cm.get("p1" if is_black else "p2", "")
+                c_op_r = cm.get("r1" if is_black else "r2", "")
+                if not my_name and c_my_n:
+                    my_name = c_my_n
+                if not opp_name and c_op_n:
+                    opp_name = c_op_n
+                if not my_rating and c_my_r:
+                    my_rating = c_my_r
+                if not opp_rating and c_op_r:
+                    opp_rating = c_op_r
+
+        # Katman 3: WebSocket / HTTP pasif dinleyicisi
+        ws = self._ws_game_info
+        if ws:
+            if not my_name:
+                my_name = ws.get("bottom_name") or (ws.get("black_name" if is_black else "white_name") if is_black is not None else "") or ""
+            if not my_rating:
+                my_rating = ws.get("bottom_rating") or (ws.get("black_rating" if is_black else "white_rating") if is_black is not None else "") or ""
+            if not opp_name:
+                opp_name = ws.get("top_name") or (ws.get("white_name" if is_black else "black_name") if is_black is not None else "") or ""
+            if not opp_rating:
+                opp_rating = ws.get("top_rating") or (ws.get("white_rating" if is_black else "black_rating") if is_black is not None else "") or ""
+
+        # Katman 4: Aynı oturum içinden /callback/live/game/<id> JSON sorgusu
+        if not (my_name and my_rating and opp_name and opp_rating):
+            cb = self._fetch_chesscom_game_callback()
+            if cb:
+                if not my_name:
+                    my_name = cb.get("bottom_name") or (cb.get("black_name" if is_black else "white_name") if is_black is not None else "") or ""
+                if not my_rating:
+                    my_rating = cb.get("bottom_rating") or (cb.get("black_rating" if is_black else "white_rating") if is_black is not None else "") or ""
+                if not opp_name:
+                    opp_name = cb.get("top_name") or (cb.get("white_name" if is_black else "black_name") if is_black is not None else "") or ""
+                if not opp_rating:
+                    opp_rating = cb.get("top_rating") or (cb.get("white_rating" if is_black else "black_rating") if is_black is not None else "") or ""
+
+        # Kullanıcı adımız hâlâ boşsa CHESS_USERNAME (e-posta değilse) yedeğini kullan
+        if not my_name and self.username and "@" not in self.username:
+            my_name = self.username.strip()
+
+        # Katman 5: Hâlâ Elo boşsa Chess.com herkese açık istatistik API'sinden tamamla
         if my_name and not my_rating:
             my_rating = self._fetch_chesscom_api_rating(my_name)
         if opp_name and not opp_rating:
@@ -2777,7 +3233,7 @@ class LichessAdapter(BaseSiteAdapter):
         return my_sec, opp_sec, my_str, opp_str
 
     def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
-        res = safe_evaluate(self.page, """
+        res = safe_evaluate(self.page, r"""
         () => {
             const readUser = (sel) => {
                 const root = document.querySelector(sel);
@@ -2786,6 +3242,11 @@ class LichessAdapter(BaseSiteAdapter):
                 const rEl = root.querySelector('rating');
                 if (rEl && (rEl.innerText || rEl.textContent || '').trim()) {
                     const m = (rEl.innerText || rEl.textContent).trim().match(/(\d{3,4}\??)/);
+                    if (m) rating = m[1];
+                }
+                if (!rating) {
+                    const rawTxt = (root.innerText || root.textContent || '').replace(/\d+:\d+(?:\.\d+)?/g, ' ');
+                    const m = rawTxt.match(/(?:^|\s)(\d{3,4}\??)(?:\s|$)/);
                     if (m) rating = m[1];
                 }
                 let name = '';
@@ -2897,6 +3358,11 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
 
     players_info = adapter.get_players_info(is_black=is_black)
+    last_players_logged = ""
+    if any(players_info.values()):
+        p_sig = f"{players_info.get('my_name','')} ({players_info.get('my_rating','')}) vs {players_info.get('opp_name','')} ({players_info.get('opp_rating','')})"
+        last_players_logged = p_sig
+        log(f"[*] Oyuncular: {p_sig}")
     DASHBOARD.update(
         status="Maç devam ediyor",
         status_tone="",
@@ -3015,12 +3481,27 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         if now - last_clock_sync >= 1.0:
             last_clock_sync = now
             update_clocks_and_zero_tracker()
-        if now - last_player_sync >= 4.0:
+        if now - last_player_sync >= 3.0:
             last_player_sync = now
+            try:
+                live_url = adapter.page.url or ""
+                if ("/game/" in live_url or ("lichess.org/" in live_url and len(live_url) > 25)) and live_url != game_url:
+                    game_url = live_url
+                    DASHBOARD.update(game_url=game_url)
+            except Exception:
+                pass
             p_info = adapter.get_players_info(is_black=is_black)
             non_empty = {k: v for k, v in p_info.items() if v}
             if non_empty:
                 DASHBOARD.update(**non_empty)
+                with DASHBOARD.lock:
+                    cur_sig = (
+                        f"{DASHBOARD.state.get('my_name','')} ({DASHBOARD.state.get('my_rating','')}) vs "
+                        f"{DASHBOARD.state.get('opp_name','')} ({DASHBOARD.state.get('opp_rating','')})"
+                    )
+                if cur_sig != last_players_logged and any(non_empty.get(k) for k in ("my_rating", "opp_rating", "opp_name")):
+                    last_players_logged = cur_sig
+                    log(f"[*] Oyuncular güncellendi: {cur_sig}")
 
         over_info = detect_any_game_over()
         if over_info:
