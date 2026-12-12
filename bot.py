@@ -1781,6 +1781,78 @@ class ChessComAdapter(BaseSiteAdapter):
         }
         """, default=None)
 
+    def is_play_ui_rendered(self) -> dict:
+        """Sayfanın CSS/JS ve satranç tahtasıyla düzgün yüklenip yüklenmediğini denetler."""
+        res = safe_evaluate(self.page, """
+        () => {
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const br = board ? board.getBoundingClientRect() : null;
+            const hasBoard = !!(br && br.width >= 180 && br.height >= 180);
+            const hasSidebar = !!document.querySelector(
+                '#board-layout-sidebar, .board-layout-sidebar, .create-game-component, .new-game-index-component, .quick-play-component'
+            );
+            let loadedSheets = 0;
+            for (const s of document.styleSheets) {
+                try {
+                    if (s.cssRules && s.cssRules.length > 0) loadedSheets++;
+                } catch (e) {
+                    // Cross-origin stylesheet yüklendiyse cssRules SecurityError fırlatır; yüklü sayılır
+                    loadedSheets++;
+                }
+            }
+            return {
+                ready: hasBoard || hasSidebar,
+                hasBoard,
+                hasSidebar,
+                loadedSheets,
+                title: document.title || '',
+                url: window.location.href || ''
+            };
+        }
+        """, default={})
+        return res if isinstance(res, dict) else {"ready": False}
+
+    def clear_browser_cache(self):
+        try:
+            cdp = self.context.new_cdp_session(self.page)
+            cdp.send("Network.clearBrowserCache")
+            cdp.detach()
+        except Exception:
+            pass
+
+    def load_play_page_reliably(self, url: str = "https://www.chess.com/play/online") -> bool:
+        """CDN/CSS kesintisinde bozuk yüklenen Chess.com sayfasını algılayıp otomatik yeniler."""
+        for attempt in range(1, 4):
+            try:
+                if attempt == 1:
+                    self.page.goto(url, wait_until="load", timeout=35000)
+                else:
+                    log(f"[*] Sayfa eksik/CSS'siz yüklendi, önbellek temizlenip yeniden deneniyor ({attempt}/3)...")
+                    self.clear_browser_cache()
+                    self.page.goto(url, wait_until="load", timeout=35000)
+            except Exception as e:
+                log(f"[*] Sayfa yükleme zaman aşımı ({attempt}/3), DOM kontrol ediliyor: {str(e)[:80]}")
+
+            self.pass_cf_if_needed()
+
+            # JS bileşenlerinin (tahta / yan panel) DOM'a yerleşmesi için bekle
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                state = self.is_play_ui_rendered()
+                if state.get("ready"):
+                    return True
+                time.sleep(0.5)
+
+            state = self.is_play_ui_rendered()
+            log(
+                f"[!] Play arayüzü henüz yüklenmedi (deneme {attempt}/3 | "
+                f"board={state.get('hasBoard')} sidebar={state.get('hasSidebar')} "
+                f"css={state.get('loadedSheets')} url={state.get('url')})"
+            )
+            time.sleep(2.0)
+
+        return bool(self.is_play_ui_rendered().get("ready"))
+
     def click_start_play_button(self, timeout_sec: float = 10.0) -> bool:
         sels = [
             "button[data-cy='new-game-index-play']",
@@ -1789,6 +1861,10 @@ class ChessComAdapter(BaseSiteAdapter):
             ".quick-play-component button[class*='primary']",
             "#board-layout-sidebar button[class*='primary']",
             ".board-layout-sidebar button[class*='primary']",
+            "#board-layout-sidebar button:has-text('Oyna')",
+            ".board-layout-sidebar button:has-text('Oyna')",
+            "#board-layout-sidebar button:has-text('Play')",
+            ".board-layout-sidebar button:has-text('Play')",
             "button:has-text('Oyunu Başlatın')",
             "button:has-text('Start Game')",
             "button.ui_v5-button-primary",
@@ -1871,21 +1947,22 @@ class ChessComAdapter(BaseSiteAdapter):
     def start_new_game(self, prev_game_url: str = "") -> str:
         DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log("[*] Chess.com yeni maç başlatılıyor...")
-        self.page.goto("https://www.chess.com/play/online", wait_until="domcontentloaded", timeout=30000)
-        time.sleep(2.5)
-        self.pass_cf_if_needed()
+        self.load_play_page_reliably("https://www.chess.com/play/online")
+        time.sleep(1.5)
         dismiss_popups_and_banners(self.page, self.is_game_over)
 
-        if not self.click_start_play_button(timeout_sec=8.0):
+        if not self.click_start_play_button(timeout_sec=10.0):
             log("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
             try:
                 find_first_visible(self.page, ["[data-tab='newGame']", "a[href*='/play/online/new']"], timeout_ms=4000).click()
                 time.sleep(1.5)
             except Exception:
-                self.page.goto("https://www.chess.com/play/online/new", wait_until="domcontentloaded", timeout=30000)
-                time.sleep(2.0)
+                self.load_play_page_reliably("https://www.chess.com/play/online/new")
+                time.sleep(1.5)
 
-            if not self.click_start_play_button(timeout_sec=10.0):
+            if not self.click_start_play_button(timeout_sec=12.0):
+                st = self.is_play_ui_rendered()
+                log(f"[!] Hata anı durum -> board={st.get('hasBoard')} sidebar={st.get('hasSidebar')} css={st.get('loadedSheets')} url={st.get('url')}")
                 self.page.screenshot(path="debug_no_play_button.png")
                 raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
 
@@ -3064,6 +3141,8 @@ def main():
                 "--start-maximized",
                 "--disable-notifications",
                 "--disable-infobars",
+                "--disable-quic",
+                "--disable-dev-shm-usage",
             ],
         )
         page = context.pages[0] if context.pages else context.new_page()
