@@ -838,14 +838,21 @@ function updateReviewControls(displayPly, maxPly) {
   }
 }
 
+let lastMovesRenderKey = "";
+let lastLogsText = "";
+
 function renderMoveList(s, displayPly, maxPly) {
   const moves = (s && Array.isArray(s.moves_san)) ? s.moves_san : [];
+  const canJump = liveHistory.length > 1;
+  const movesKey = `${moves.length}|${moves[moves.length - 1] || ""}|${displayPly}|${maxPly}|${canJump ? 1 : 0}`;
+  if (movesKey === lastMovesRenderKey) return;
+  lastMovesRenderKey = movesKey;
+
   const movesEl = document.getElementById("moves");
   if (!moves.length) {
     movesEl.textContent = "Henüz hamle yok.";
     return;
   }
-  const canJump = liveHistory.length > 1;
   let mHtml = "";
   for (let i = 0; i < moves.length; i++) {
     const plyNum = i + 1;
@@ -856,9 +863,19 @@ function renderMoveList(s, displayPly, maxPly) {
     mHtml += `<span class="${cls}" data-ply="${canJump ? Math.min(plyNum, maxPly) : ""}">${moves[i]}</span> `;
   }
   movesEl.innerHTML = mHtml;
+
+  // Yalnızca #moves kutusunun içini kaydır (ana sayfa scroll konumuna asla dokunma)
   const activeNode = movesEl.querySelector(".mply.viewing");
   if (activeNode) {
-    activeNode.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const boxRect = movesEl.getBoundingClientRect();
+    const nodeRect = activeNode.getBoundingClientRect();
+    const relTop = nodeRect.top - boxRect.top + movesEl.scrollTop;
+    const relBottom = relTop + nodeRect.height;
+    if (relTop < movesEl.scrollTop) {
+      movesEl.scrollTop = Math.max(0, relTop - 6);
+    } else if (relBottom > movesEl.scrollTop + movesEl.clientHeight) {
+      movesEl.scrollTop = relBottom - movesEl.clientHeight + 6;
+    }
   } else {
     movesEl.scrollTop = movesEl.scrollHeight;
   }
@@ -1037,8 +1054,15 @@ function render(s) {
   }
 
   const logsEl = document.getElementById("logs");
-  logsEl.textContent = (s.logs || []).join("\n");
-  logsEl.scrollTop = logsEl.scrollHeight;
+  const nextLogs = (s.logs || []).join("\n");
+  if (nextLogs !== lastLogsText) {
+    const nearBottom = (logsEl.scrollHeight - logsEl.scrollTop - logsEl.clientHeight) < 28;
+    lastLogsText = nextLogs;
+    logsEl.textContent = nextLogs;
+    if (nearBottom) {
+      logsEl.scrollTop = logsEl.scrollHeight;
+    }
+  }
 }
 
 function initControls() {
