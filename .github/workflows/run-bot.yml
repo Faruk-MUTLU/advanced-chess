@@ -172,6 +172,7 @@ jobs:
             chmod +x bin/cloudflared
           fi
 
+
       - name: Botu sanal ekranda çalıştır
         env:
           CHESS_USERNAME: ${{ secrets.CHESS_USERNAME }}
@@ -180,6 +181,10 @@ jobs:
           LICHESS_USERNAME: ${{ secrets.LICHESS_USERNAME }}
           LICHESS_PASSWORD: ${{ secrets.LICHESS_PASSWORD }}
           LICHESS_COOKIES: ${{ secrets.LICHESS_COOKIES }}
+          PANEL_TOKEN: ${{ secrets.PANEL_TOKEN }}
+          SERVEO_SUBDOMAIN: ${{ secrets.SERVEO_SUBDOMAIN }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CLOUDFLARE_TUNNEL_URL: ${{ secrets.CLOUDFLARE_TUNNEL_URL }}
           SITE: ${{ inputs.site }}
           TIME_CONTROL: ${{ inputs.time_control }}
           STOCKFISH_PATH: ${{ github.workspace }}/bin/stockfish
@@ -207,4 +212,5 @@ jobs:
         with:
           name: debug-screenshots
           path: debug_*.png
+
           if-no-files-found: ignore
