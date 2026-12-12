@@ -1568,7 +1568,7 @@ class BaseSiteAdapter:
     def get_clocks(self) -> tuple[float | None, float | None, str, str]:
         return None, None, "--:--", "--:--"
 
-    def get_players_info(self) -> dict[str, str]:
+    def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
         return {"my_name": "", "my_rating": "", "opp_name": "", "opp_rating": ""}
 
     def get_raw_game_over(self) -> dict:
@@ -1652,6 +1652,7 @@ class ChessComAdapter(BaseSiteAdapter):
         self.username = os.getenv("CHESS_USERNAME")
         self.password = os.getenv("CHESS_PASSWORD")
         self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
+        self._api_rating_cache: dict[str, str] = {}
 
     def is_logged_in_dom(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -1995,62 +1996,305 @@ class ChessComAdapter(BaseSiteAdapter):
         opp_sec, opp_str = parse_clock_text(res[1])
         return my_sec, opp_sec, my_str, opp_str
 
-    def get_players_info(self) -> dict[str, str]:
-        res = safe_evaluate(self.page, """
+    def _fetch_chesscom_api_rating(self, username: str) -> str:
+        """DOM'da Elo görünmezse Chess.com herkese açık istatistik API'sinden puanı çeker (önbellekli)."""
+        uname = (username or "").strip().lower()
+        if not uname or " " in uname or uname in ("opponent", "rakip", "guest", "anonymous"):
+            return ""
+        if uname in self._api_rating_cache:
+            return self._api_rating_cache[uname]
+
+        self._api_rating_cache[uname] = ""
+        try:
+            url = f"https://api.chess.com/pub/player/{uname}/stats"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (ChessBotPanel)"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            base_min = 10
+            m_tc = re.match(r"^\s*(\d+)", TIME_CONTROL)
+            if m_tc:
+                base_min = int(m_tc.group(1))
+            if base_min < 3:
+                order = ("chess_bullet", "chess_blitz", "chess_rapid")
+            elif base_min < 10:
+                order = ("chess_blitz", "chess_rapid", "chess_bullet")
+            else:
+                order = ("chess_rapid", "chess_blitz", "chess_bullet")
+
+            for key in order:
+                rating_val = ((data.get(key) or {}).get("last") or {}).get("rating")
+                if isinstance(rating_val, int) and 100 <= rating_val <= 4000:
+                    self._api_rating_cache[uname] = str(rating_val)
+                    return str(rating_val)
+        except Exception:
+            pass
+        return ""
+
+    def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
+        res = safe_evaluate(self.page, r"""
         () => {
-            const readPlayer = (roots) => {
-                let root = null;
-                for (const s of roots) {
-                    const el = document.querySelector(s);
-                    if (el) { root = el; break; }
+            const cleanElo = (val) => {
+                if (val === null || val === undefined) return '';
+                const s = String(val).trim();
+                const m = s.match(/^\(?(\d{3,4}\??)\)?$/);
+                if (!m) return '';
+                const num = parseInt(m[1], 10);
+                return (num >= 100 && num <= 4000) ? m[1] : '';
+            };
+
+            const collectAll = (root) => {
+                const out = [];
+                if (!root) return out;
+                const stack = [root];
+                while (stack.length) {
+                    const node = stack.pop();
+                    if (!node || node.nodeType !== 1) continue;
+                    out.push(node);
+                    if (node.shadowRoot) {
+                        for (const ch of node.shadowRoot.children) stack.push(ch);
+                    }
+                    for (const ch of node.children) stack.push(ch);
                 }
+                return out;
+            };
+
+            const queryDeepFirst = (root, selectors) => {
+                const nodes = collectAll(root);
+                for (const sel of selectors) {
+                    for (const el of nodes) {
+                        try {
+                            if (el.matches && el.matches(sel)) {
+                                const txt = (el.innerText || el.textContent || '').trim();
+                                if (txt) return { el, txt };
+                            }
+                        } catch (e) {}
+                    }
+                }
+                return null;
+            };
+
+            const extractEloFromText = (txt, username) => {
+                if (!txt) return '';
+                let cleaned = txt;
+                if (username) cleaned = cleaned.split(username).join(' ');
+                // 1) Öncelik: Chess.com parantezli Elo biçimi "(1234)"
+                const paren = cleaned.match(/\(\s*(\d{3,4}\??)\s*\)/);
+                if (paren) {
+                    const n = parseInt(paren[1], 10);
+                    if (n >= 100 && n <= 4000) return paren[1];
+                }
+                // 2) Yedek: saat (10:00) ve puan değişimi (+8/-7) dışındaki 3-4 haneli sayı
+                const stripped = cleaned
+                    .replace(/\d+:\d+(?:\.\d+)?/g, ' ')
+                    .replace(/[+-]\s*\d+/g, ' ');
+                const standalone = stripped.match(/(?:^|\s)(\d{3,4}\??)(?:\s|$)/);
+                if (standalone) {
+                    const n = parseInt(standalone[1], 10);
+                    if (n >= 100 && n <= 4000) return standalone[1];
+                }
+                return '';
+            };
+
+            const textExcludingNoise = (root) => {
+                if (!root) return '';
+                const parts = [];
+                const walk = (node) => {
+                    if (!node) return;
+                    if (node.nodeType === 3) {
+                        const t = (node.nodeValue || '').trim();
+                        if (t) parts.push(t);
+                        return;
+                    }
+                    if (node.nodeType !== 1) return;
+                    const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+                    if (
+                        cls.includes('clock') ||
+                        cls.includes('captured') ||
+                        cls.includes('material') ||
+                        cls.includes('score') ||
+                        cls.includes('diff') ||
+                        cls.includes('change')
+                    ) return;
+                    if (node.shadowRoot) {
+                        for (const ch of node.shadowRoot.childNodes) walk(ch);
+                    }
+                    for (const ch of node.childNodes) walk(ch);
+                };
+                walk(root);
+                return parts.join(' ');
+            };
+
+            const readPlayer = (root) => {
                 if (!root) return { name: '', rating: '' };
-                let name = '';
-                for (const s of [
+                const nameHit = queryDeepFirst(root, [
                     '[data-test-element="user-tagline-username"]',
+                    '[data-cy="user-tagline-username"]',
+                    '.cc-user-username-component',
                     '.user-username-component',
                     '.user-tagline-username',
-                    'a.user-username-link'
-                ]) {
-                    const el = root.querySelector(s);
-                    if (el && (el.innerText || '').trim()) {
-                        name = el.innerText.trim();
-                        break;
+                    'a.user-username-link',
+                    'a[href*="/member/"]',
+                    '[class*="username"]'
+                ]);
+                let name = nameHit ? nameHit.txt.split('\n')[0].trim() : '';
+
+                let rating = '';
+                const ratingHit = queryDeepFirst(root, [
+                    '[data-test-element="user-tagline-rating"]',
+                    '[data-cy="user-tagline-rating"]',
+                    '[data-test-element*="rating"]',
+                    '[data-cy*="rating"]',
+                    '.user-tagline-rating',
+                    '.cc-user-rating-default',
+                    '.cc-user-rating-white',
+                    '.cc-user-rating-black',
+                    '.cc-user-rating-grey',
+                    '.cc-user-rating-component',
+                    'cc-user-rating',
+                    '[class*="user-rating"]',
+                    '[class*="tagline-rating"]',
+                    '[class*="player-rating"]'
+                ]);
+                if (ratingHit) {
+                    const m = ratingHit.txt.match(/(\d{3,4}\??)/);
+                    if (m) rating = cleanElo(m[1]);
+                }
+
+                // Tagline bloğu veya kullanıcı adının üst kapsayıcısından "(1234)" oku
+                if (!rating) {
+                    const tagline = root.querySelector(
+                        '.user-tagline-component, .player-tagline, .cc-user-block-component, .player-row-username, [class*="tagline"]'
+                    );
+                    if (tagline) {
+                        rating = extractEloFromText(textExcludingNoise(tagline), name);
                     }
                 }
-                let rating = '';
-                for (const s of [
-                    '[data-test-element="user-tagline-rating"]',
-                    '.user-tagline-rating',
-                    '.cc-user-rating-white',
-                    '.user-rating'
-                ]) {
-                    const el = root.querySelector(s);
-                    if (el && (el.innerText || '').trim()) {
-                        const m = el.innerText.trim().match(/(\d{3,4}\??)/);
-                        if (m) { rating = m[1]; break; }
+                if (!rating && nameHit && nameHit.el && nameHit.el.parentElement) {
+                    rating = extractEloFromText(textExcludingNoise(nameHit.el.parentElement), name);
+                    if (!rating && nameHit.el.parentElement.parentElement) {
+                        rating = extractEloFromText(textExcludingNoise(nameHit.el.parentElement.parentElement), name);
                     }
+                }
+                if (!rating) {
+                    rating = extractEloFromText(textExcludingNoise(root), name);
+                }
+
+                if (rating && name.includes('(' + rating + ')')) {
+                    name = name.replace('(' + rating + ')', '').trim();
                 }
                 return { name, rating };
             };
-            const me = readPlayer(['#board-layout-player-bottom', '.board-layout-bottom', '.player-bottom']);
-            const opp = readPlayer(['#board-layout-player-top', '.board-layout-top', '.player-top']);
+
+            const pickFirst = (sels) => {
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el) return el;
+                }
+                return null;
+            };
+
+            let botRoot = pickFirst([
+                '#board-layout-player-bottom',
+                '.board-layout-player-bottom',
+                '.board-layout-bottom',
+                '.player-bottom',
+                '[data-cy="player-bottom"]'
+            ]);
+            let topRoot = pickFirst([
+                '#board-layout-player-top',
+                '.board-layout-player-top',
+                '.board-layout-top',
+                '.player-top',
+                '[data-cy="player-top"]'
+            ]);
+
+            // Eğer standart ID'ler bulunamadıysa tahtanın üstündeki ve altındaki oyuncu bileşenlerini konuma göre bul
+            if (!botRoot || !topRoot) {
+                const board = document.querySelector('wc-chess-board, chess-board');
+                if (board) {
+                    const br = board.getBoundingClientRect();
+                    const midY = br.top + br.height / 2.0;
+                    const cands = Array.from(document.querySelectorAll(
+                        '.player-component, .player-row-wrapper, .player-tagline, .cc-user-block-component'
+                    )).filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 80 && r.height > 15 && r.left < br.right + 40;
+                    });
+                    for (const el of cands) {
+                        const r = el.getBoundingClientRect();
+                        const cy = r.top + r.height / 2.0;
+                        if (cy < midY && !topRoot) topRoot = el;
+                        if (cy >= midY && !botRoot) botRoot = el;
+                    }
+                }
+            }
+
+            let me = readPlayer(botRoot);
+            let opp = readPlayer(topRoot);
+
+            // Katman 2: Chess.com wc-chess-board game.getHeaders() üzerinden kesin WhiteElo/BlackElo yedeği
+            let hdr = null;
+            try {
+                const b = document.querySelector('wc-chess-board, chess-board');
+                if (b && b.game && typeof b.game.getHeaders === 'function') {
+                    hdr = b.game.getHeaders();
+                }
+            } catch (e) {}
+
             return {
                 my_name: me.name,
                 my_rating: me.rating,
                 opp_name: opp.name,
-                opp_rating: opp.rating
+                opp_rating: opp.rating,
+                headers: hdr && typeof hdr === 'object' ? {
+                    White: hdr.White || '',
+                    Black: hdr.Black || '',
+                    WhiteElo: hdr.WhiteElo || '',
+                    BlackElo: hdr.BlackElo || ''
+                } : null
             };
         }
         """, default=None)
+
+        my_name = ""
+        my_rating = ""
+        opp_name = ""
+        opp_rating = ""
+
         if isinstance(res, dict):
-            return {
-                "my_name": str(res.get("my_name") or "").strip(),
-                "my_rating": str(res.get("my_rating") or "").strip(),
-                "opp_name": str(res.get("opp_name") or "").strip(),
-                "opp_rating": str(res.get("opp_rating") or "").strip(),
-            }
-        return {"my_name": "", "my_rating": "", "opp_name": "", "opp_rating": ""}
+            my_name = str(res.get("my_name") or "").strip()
+            my_rating = str(res.get("my_rating") or "").strip()
+            opp_name = str(res.get("opp_name") or "").strip()
+            opp_rating = str(res.get("opp_rating") or "").strip()
+
+            hdr = res.get("headers")
+            if isinstance(hdr, dict) and is_black is not None:
+                h_my_name = str(hdr.get("Black" if is_black else "White") or "").strip()
+                h_opp_name = str(hdr.get("White" if is_black else "Black") or "").strip()
+                h_my_elo = str(hdr.get("BlackElo" if is_black else "WhiteElo") or "").strip()
+                h_opp_elo = str(hdr.get("WhiteElo" if is_black else "BlackElo") or "").strip()
+                if not my_name and h_my_name and h_my_name != "?":
+                    my_name = h_my_name
+                if not opp_name and h_opp_name and h_opp_name != "?":
+                    opp_name = h_opp_name
+                if not my_rating and re.match(r"^\d{3,4}\??$", h_my_elo):
+                    my_rating = h_my_elo
+                if not opp_rating and re.match(r"^\d{3,4}\??$", h_opp_elo):
+                    opp_rating = h_opp_elo
+
+        # Katman 3: DOM/Header yine de boş döndüyse Chess.com API'sinden (önbellekli) tamamla
+        if my_name and not my_rating:
+            my_rating = self._fetch_chesscom_api_rating(my_name)
+        if opp_name and not opp_rating:
+            opp_rating = self._fetch_chesscom_api_rating(opp_name)
+
+        return {
+            "my_name": my_name,
+            "my_rating": my_rating,
+            "opp_name": opp_name,
+            "opp_rating": opp_rating,
+        }
 
     def get_raw_game_over(self) -> dict:
         res = safe_evaluate(self.page, """
@@ -2446,7 +2690,7 @@ class LichessAdapter(BaseSiteAdapter):
         opp_sec, opp_str = parse_clock_text(res[1])
         return my_sec, opp_sec, my_str, opp_str
 
-    def get_players_info(self) -> dict[str, str]:
+    def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
         res = safe_evaluate(self.page, """
         () => {
             const readUser = (sel) => {
@@ -2566,7 +2810,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     consecutive_move_failures = 0
     zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
 
-    players_info = adapter.get_players_info()
+    players_info = adapter.get_players_info(is_black=is_black)
     DASHBOARD.update(
         status="Maç devam ediyor",
         status_tone="",
@@ -2687,9 +2931,10 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             update_clocks_and_zero_tracker()
         if now - last_player_sync >= 4.0:
             last_player_sync = now
-            p_info = adapter.get_players_info()
-            if any(p_info.values()):
-                DASHBOARD.update(**p_info)
+            p_info = adapter.get_players_info(is_black=is_black)
+            non_empty = {k: v for k, v in p_info.items() if v}
+            if non_empty:
+                DASHBOARD.update(**non_empty)
 
         over_info = detect_any_game_over()
         if over_info:
