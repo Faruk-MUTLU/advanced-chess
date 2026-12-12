@@ -21,9 +21,17 @@ SITE = (os.getenv("SITE") or "chess.com").strip().lower()
 TIME_CONTROL = (os.getenv("TIME_CONTROL") or "10+0").strip()
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/usr/games/stockfish")
 CLOUDFLARED_PATH = os.getenv("CLOUDFLARED_PATH", "./bin/cloudflared")
+NGROK_PATH = os.getenv("NGROK_PATH", "./bin/ngrok")
 MAX_GAMES = max(1, int((os.getenv("MAX_GAMES") or "1").strip()))
 ACCURACY_PROFILE = (os.getenv("ACCURACY_PROFILE") or "70-80").strip()
 LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
+
+# Sabit panel linki ayarları (GitHub Secrets üzerinden verilir)
+PANEL_TOKEN_ENV = (os.getenv("PANEL_TOKEN") or "").strip()
+NGROK_AUTHTOKEN = (os.getenv("NGROK_AUTHTOKEN") or "").strip()
+NGROK_DOMAIN = (os.getenv("NGROK_DOMAIN") or "").strip()
+CF_TUNNEL_TOKEN = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
 
 
 def parse_float_env(name: str, default: float) -> float:
@@ -71,7 +79,7 @@ OPENING_BOOK: dict[tuple[str, ...], list[str]] = {
 }
 
 
-# ===================== CANLI SATRANÇ PANELİ (WEB SİMÜLASYONU) =====================
+# ===================== CANLI SATRANÇ PANELİ (SABİT LİNK DESTEKLİ) =====================
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="tr">
@@ -335,7 +343,11 @@ function render(s) {
 
 async function poll() {
   try {
-    const res = await fetch("/state.json?k=" + encodeURIComponent(TOKEN) + "&t=" + Date.now(), { cache: "no-store" });
+    const qs = TOKEN ? ("?k=" + encodeURIComponent(TOKEN) + "&t=" + Date.now()) : ("?t=" + Date.now());
+    const res = await fetch("/state.json" + qs, {
+      cache: "no-store",
+      headers: { "ngrok-skip-browser-warning": "true" }
+    });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     render(data);
@@ -354,11 +366,17 @@ poll();
 
 
 class LiveDashboard:
-    """Botun durumunu bellekte tutar, yerel web sunucusu ve tünel üzerinden yayınlar."""
+    """Botun durumunu bellekte tutar; sabit link (Cloudflare/Ngrok) veya yedek tünellerle yayınlar."""
 
     def __init__(self, port: int = 6080):
         self.port = port
-        self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+        if PANEL_TOKEN_ENV.lower() in ("none", "off", "0", "false"):
+            self.token = ""
+        elif PANEL_TOKEN_ENV:
+            self.token = PANEL_TOKEN_ENV
+        else:
+            self.token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+
         self.lock = threading.Lock()
         self.server: ThreadingHTTPServer | None = None
         self.tunnel_proc: subprocess.Popen | None = None
@@ -451,6 +469,12 @@ class LiveDashboard:
 
         self.update(**updates)
 
+    def _format_public_link(self, base_url: str) -> str:
+        clean = base_url.rstrip("/")
+        if self.token:
+            return f"{clean}/?k={self.token}"
+        return f"{clean}/"
+
     def _start_http_server(self):
         dash = self
         html_bytes = DASHBOARD_HTML.replace("__TOKEN__", self.token).encode("utf-8")
@@ -462,6 +486,8 @@ class LiveDashboard:
                 return
 
             def _authorized(self, query) -> bool:
+                if not dash.token:
+                    return True
                 vals = query.get("k", [])
                 return len(vals) > 0 and vals[0] == dash.token
 
@@ -497,10 +523,16 @@ class LiveDashboard:
         self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def _verify_tunnel(self, url: str) -> bool:
-        for _ in range(6):
+    def _verify_tunnel(self, url: str, attempts: int = 6) -> bool:
+        for _ in range(attempts):
             try:
-                req = urllib.request.Request(f"{url}/health", headers={"User-Agent": "Mozilla/5.0"})
+                req = urllib.request.Request(
+                    f"{url.rstrip('/')}/health",
+                    headers={
+                        "User-Agent": "Mozilla/5.0",
+                        "ngrok-skip-browser-warning": "true",
+                    },
+                )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     if b"ok" in resp.read():
                         return True
@@ -508,6 +540,106 @@ class LiveDashboard:
                 pass
             time.sleep(1.5)
         return False
+
+    def _start_cloudflare_named_tunnel(self) -> str:
+        if not CF_TUNNEL_TOKEN or not os.path.exists(CLOUDFLARED_PATH):
+            return ""
+        log_path = "/tmp/cf_named.log"
+        try:
+            log_file = open(log_path, "w", encoding="utf-8")
+            proc = subprocess.Popen(
+                [
+                    CLOUDFLARED_PATH, "tunnel",
+                    "--no-autoupdate",
+                    "--protocol", "http2",
+                    "run", "--token", CF_TUNNEL_TOKEN,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception as e:
+            print(f"[!] Cloudflare sabit tünel başlatılamadı: {e}", flush=True)
+            return ""
+
+        ready = False
+        for _ in range(14):
+            if proc.poll() is not None:
+                break
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                if "Registered tunnel connection" in content or "Connection registered" in content:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+        if ready or proc.poll() is None:
+            self.tunnel_proc = proc
+            if CF_TUNNEL_URL:
+                return CF_TUNNEL_URL
+            return "CLOUDFLARE_NAMED_ACTIVE"
+
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        print("[!] Cloudflare sabit tünel bağlanamadı, yedek tünele geçiliyor...", flush=True)
+        return ""
+
+    def _start_ngrok_static_tunnel(self) -> str:
+        if not NGROK_AUTHTOKEN or not NGROK_DOMAIN or not os.path.exists(NGROK_PATH):
+            return ""
+        clean_domain = re.sub(r"^https?://", "", NGROK_DOMAIN).split("/")[0].strip()
+        if not clean_domain:
+            return ""
+
+        log_path = "/tmp/ngrok_panel.log"
+        try:
+            log_file = open(log_path, "w", encoding="utf-8")
+            proc = subprocess.Popen(
+                [
+                    NGROK_PATH, "http", f"http://127.0.0.1:{self.port}",
+                    "--authtoken", NGROK_AUTHTOKEN,
+                    "--domain", clean_domain,
+                    "--log", "stdout",
+                    "--log-format", "logfmt",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception as e:
+            print(f"[!] Ngrok başlatılamadı: {e}", flush=True)
+            return ""
+
+        target_url = f"https://{clean_domain}"
+        started = False
+        for _ in range(14):
+            if proc.poll() is not None:
+                break
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                if "started tunnel" in content or clean_domain in content:
+                    started = True
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+        if started and self._verify_tunnel(target_url, attempts=5):
+            self.tunnel_proc = proc
+            return target_url
+
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        print("[!] Ngrok sabit link doğrulanamadı, yedek tünele geçiliyor...", flush=True)
+        return ""
 
     def _try_tunnel_cmd(self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True) -> str:
         try:
@@ -556,8 +688,21 @@ class LiveDashboard:
             print(f"[!] Canlı panel başlatılamadı: {e}", flush=True)
             return
 
-        url = ""
-        if os.path.exists(CLOUDFLARED_PATH):
+        # 1) Öncelik: Cloudflare Sabit Tünel (kendi alan adınız varsa)
+        url = self._start_cloudflare_named_tunnel()
+        if url == "CLOUDFLARE_NAMED_ACTIVE":
+            suffix = f"/?k={self.token}" if self.token else "/"
+            print("================================================================", flush=True)
+            print(f"SABIT CLOUDFLARE TUNELI AKTIF (Parametre: {suffix})", flush=True)
+            print("================================================================", flush=True)
+            return
+
+        # 2) Öncelik: Ngrok Ücretsiz Sabit Alan Adı
+        if not url:
+            url = self._start_ngrok_static_tunnel()
+
+        # 3) Yedek: Geçici rastgele tüneller (sabit link tanımlı değilse)
+        if not url and os.path.exists(CLOUDFLARED_PATH):
             url = self._try_tunnel_cmd(
                 [CLOUDFLARED_PATH, "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{self.port}", "--no-autoupdate"],
                 "/tmp/cf_panel.log",
@@ -602,7 +747,7 @@ class LiveDashboard:
 
         if url:
             print("================================================================", flush=True)
-            print(f"CANLI SATRANC PANELI: {url}/?k={self.token}", flush=True)
+            print(f"CANLI SATRANC PANELI: {self._format_public_link(url)}", flush=True)
             print("================================================================", flush=True)
         else:
             print("[!] Canlı panel linki oluşturulamadı, bot normal devam ediyor...", flush=True)
@@ -834,7 +979,6 @@ def choose_human_move(
         w_mate = score_obj.white().mate() if score_obj else None
         return move, "normal", w_cp, w_mate
 
-    # Açılış kitabı yalnızca başlangıç pozisyonundan gelindiyse kullanılır
     if board.root().fen().split(" ")[0] == chess.STARTING_BOARD_FEN:
         history_key = tuple(m.uci() for m in board.move_stack)
         if history_key in OPENING_BOOK and random.random() < cfg["book_prob"]:
@@ -925,7 +1069,6 @@ def board_to_piece_map(board: chess.Board) -> dict[int, str]:
 
 
 def build_board_from_san_list(san_moves: list[str]) -> chess.Board | None:
-    """Hamle listesini (SAN) başlangıçtan itibaren oynatarak kesin tahta durumunu oluşturur."""
     b = chess.Board()
     for raw in san_moves:
         s = (raw or "").strip()
@@ -965,7 +1108,6 @@ def sync_board_with_dom(dom_pieces: dict[int, str], board: chess.Board) -> bool:
 
 
 def rebuild_board_from_dom(dom_pieces: dict[int, str], turn: chess.Color) -> chess.Board | None:
-    """Senkronizasyon kaybolursa ekrandaki canlı taşlardan geçerli bir tahta yeniden kurar."""
     if not dom_pieces:
         return None
     b = chess.Board(None)
@@ -1105,8 +1247,6 @@ class BaseSiteAdapter:
         self.context = context
         self.page = page
         self.mouse = mouse
-
-    # ---- Ortak Cloudflare / Turnstile Yönetimi ----
 
     def is_cf_interstitial(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -1267,8 +1407,6 @@ class BaseSiteAdapter:
                     time.sleep(1.5)
                     return
 
-    # ---- Oturum Yönetimi ----
-
     def save_session(self):
         try:
             cookies = self.context.cookies([self.base_url])
@@ -1330,7 +1468,6 @@ class BaseSiteAdapter:
         raise NotImplementedError
 
     def get_pieces_with_status(self) -> tuple[dict[int, str], bool]:
-        """Dönüş: (piece_map, is_animating)"""
         raise NotImplementedError
 
     def get_pieces(self) -> dict[int, str]:
@@ -1389,7 +1526,6 @@ class BaseSiteAdapter:
 
         self.handle_promotion(promotion, is_black, x2, y2)
 
-        # Animasyon/ağ gecikmesi için kısa süre bekle ve değişiklik oldu mu kontrol et
         for _ in range(4):
             time.sleep(0.18)
             after, anim = self.get_pieces_with_status()
@@ -1399,7 +1535,6 @@ class BaseSiteAdapter:
         if self.is_game_over():
             return True
 
-        # İlk yöntem algılanmadıysa alternatif yöntemle 1 kez tekrar dene
         if use_drag:
             self.mouse.click_at(x1, y1)
             time.sleep(random.uniform(0.09, 0.18))
@@ -2246,12 +2381,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     DASHBOARD.update_board(board, orientation)
 
     def sync_live_state() -> tuple[bool, dict[int, str]]:
-        """
-        Tahtayı 3 katmanlı olarak canlı DOM ile senkronize eder:
-        1) Kesin hamle listesi (Lichess l4x kwdb)
-        2) 1-2 yarım hamle taş farkı
-        3) 1.2 sn aşımında doğrudan DOM taşlarından yeniden kurulum
-        """
         nonlocal board, desync_since, last_fen_logged
 
         dom_pieces, is_animating = adapter.get_pieces_with_status()
@@ -2260,7 +2389,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
 
         san_moves = adapter.get_move_list_san()
 
-        # Katman 1: Site hamle listesinden kesin senkronizasyon
         if san_moves:
             rebuilt_from_san = build_board_from_san_list(san_moves)
             if rebuilt_from_san is not None and board_to_piece_map(rebuilt_from_san) == dom_pieces:
@@ -2273,7 +2401,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                     DASHBOARD.update_board(board, orientation, override_san_list=san_moves)
                 return True, dom_pieces
 
-        # Katman 2: Mevcut tahta üzerinden 1 veya 2 yarım hamle eşleştirmesi
         if sync_board_with_dom(dom_pieces, board):
             desync_since = None
             if board.fen() != last_fen_logged:
@@ -2283,7 +2410,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 DASHBOARD.update_board(board, orientation, override_san_list=san_moves or None)
             return True, dom_pieces
 
-        # Katman 3: Senkron kayması 1.2 sn sürerse canlı taşlardan tahtayı yeniden kur
         now_ts = time.time()
         if desync_since is None:
             desync_since = now_ts
@@ -2391,7 +2517,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 finish_game(aborted_mid_think)
                 break
 
-            # Tıklamadan hemen önce canlı konumun ve oynanacak taşın hâlâ yerinde olduğunu doğrula
             live_pieces, live_anim = adapter.get_pieces_with_status()
             expected_piece = board.piece_at(best_move.from_square)
             if (
@@ -2415,7 +2540,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 consecutive_move_failures += 1
                 log(f"[!] Hamle ekrana yansımadı ({best_move.uci()}, deneme {consecutive_move_failures}).")
                 if consecutive_move_failures >= 2:
-                    # Olası sıra/konum uyuşmazlığını temizlemek için DOM sırasını yeniden doğrula
                     dom_turn = adapter.get_turn_from_dom(my_color)
                     cur_pieces, _ = adapter.get_pieces_with_status()
                     if dom_turn is not None and cur_pieces:
@@ -2430,7 +2554,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
 
             consecutive_move_failures = 0
 
-            # Oynanan hamlenin tahtaya yerleşmesini bekle (çift hamle gönderimini engeller)
             prev_fen = board.fen()
             for _ in range(7):
                 time.sleep(0.2)
@@ -2526,4 +2649,5 @@ def main():
 
 
 if __name__ == "__main__":
+
     main()
