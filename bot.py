@@ -525,6 +525,7 @@ class LiveDashboard:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Access-Control-Max-Age", "86400")
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
@@ -557,18 +558,26 @@ class LiveDashboard:
         self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def _verify_tunnel(self, url: str, attempts: int = 6) -> bool:
+    def _verify_tunnel(self, url: str, attempts: int = 8) -> bool:
+        ok_streak = 0
+        req_headers = {"User-Agent": "Mozilla/5.0"}
+        if "pinggy" in url:
+            req_headers["X-Pinggy-No-Screen"] = "1"
         for _ in range(attempts):
             try:
                 req = urllib.request.Request(
                     f"{url.rstrip('/')}/health",
-                    headers={"User-Agent": "Mozilla/5.0"},
+                    headers=req_headers,
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     if b"ok" in resp.read():
-                        return True
+                        ok_streak += 1
+                        if ok_streak >= 2:
+                            return True
+                        time.sleep(1.5)
+                        continue
             except Exception:
-                pass
+                ok_streak = 0
             time.sleep(1.5)
         return False
 
