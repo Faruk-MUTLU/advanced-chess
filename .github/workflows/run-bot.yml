@@ -158,23 +158,22 @@ jobs:
             chmod +x bin/stockfish
           fi
 
-          if ! command -v Xvfb >/dev/null 2>&1 || ! command -v scrot >/dev/null 2>&1; then
+          if ! command -v Xvfb >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y xvfb scrot
+            sudo apt-get install -y xvfb
           fi
 
           if ! command -v google-chrome >/dev/null 2>&1; then
             .venv/bin/patchright install chrome
           fi
 
-          if [ "$LIVE_VIEW" = "true" ]; then
-            if ! .venv/bin/python -c "import mss, PIL" >/dev/null 2>&1; then
-              .venv/bin/pip install -q mss pillow
-            fi
-            if [ ! -x "bin/cloudflared" ]; then
-              curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o bin/cloudflared
-              chmod +x bin/cloudflared
-            fi
+          if ! .venv/bin/python -c "import mss, PIL" >/dev/null 2>&1; then
+            .venv/bin/pip install -q mss pillow
+          fi
+
+          if [ "$LIVE_VIEW" = "true" ] && [ ! -x "bin/cloudflared" ]; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o bin/cloudflared
+            chmod +x bin/cloudflared
           fi
 
       - name: Botu sanal ekranda çalıştır
@@ -221,23 +220,12 @@ jobs:
 
           TOKEN = os.environ.get("VIEW_TOKEN", "")
           PORT = int(os.environ.get("VIEW_PORT", "6080"))
-          FPS_DELAY = 0.5
+          FPS_DELAY = 0.11  # ~9 FPS
 
           latest_frame = b""
+          frame_seq = 0
           last_error = "Baslatiliyor"
-          frame_lock = threading.Lock()
-
-          def capture_with_scrot() -> bytes:
-              tmp_path = "/tmp/live_cap.jpg"
-              subprocess.run(
-                  ["scrot", "-o", "-q", "65", tmp_path],
-                  check=True,
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                  timeout=4,
-              )
-              with open(tmp_path, "rb") as f:
-                  return f.read()
+          frame_cond = threading.Condition()
 
           def capture_with_ffmpeg() -> bytes:
               disp = os.environ.get("DISPLAY", ":99")
@@ -245,17 +233,17 @@ jobs:
                   [
                       "ffmpeg", "-loglevel", "error",
                       "-f", "x11grab", "-video_size", "1280x800", "-i", disp,
-                      "-vframes", "1", "-q:v", "8", "-f", "mjpeg", "pipe:1"
+                      "-vframes", "1", "-q:v", "7", "-f", "mjpeg", "pipe:1"
                   ],
                   check=True,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
-                  timeout=4,
+                  timeout=3,
               )
               return res.stdout
 
           def capture_loop():
-              global latest_frame, last_error
+              global latest_frame, frame_seq, last_error
               use_mss = True
               sct = None
               Image = None
@@ -276,7 +264,7 @@ jobs:
                           shot = sct.grab(mon)
                           img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                           buf = io.BytesIO()
-                          img.save(buf, format="JPEG", quality=65)
+                          img.save(buf, format="JPEG", quality=62)
                           data = buf.getvalue()
                       except Exception as e:
                           use_mss = False
@@ -284,17 +272,16 @@ jobs:
 
                   if not data:
                       try:
-                          data = capture_with_scrot()
-                      except Exception as e1:
-                          try:
-                              data = capture_with_ffmpeg()
-                          except Exception as e2:
-                              last_error = f"scrot/ffmpeg: {e1} | {e2}"
+                          data = capture_with_ffmpeg()
+                      except Exception as e:
+                          last_error = f"ffmpeg: {e}"
 
                   if data:
-                      with frame_lock:
+                      with frame_cond:
                           latest_frame = data
+                          frame_seq += 1
                           last_error = ""
+                          frame_cond.notify_all()
 
                   time.sleep(FPS_DELAY)
 
@@ -312,51 +299,84 @@ jobs:
           </style>
           </head>
           <body>
-            <div id="badge">Ekran bekleniyor...</div>
+            <div id="badge">Akis baslatiliyor...</div>
             <div id="wrap"><img id="screen" alt=""></div>
             <script>
               const token = "__TOKEN__";
               const img = document.getElementById("screen");
               const badge = document.getElementById("badge");
-              let prevUrl = null;
-              async function tick() {
-                const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 8000);
-                try {
-                  const res = await fetch("/frame.jpg?k=" + encodeURIComponent(token) + "&t=" + Date.now(), {
-                    cache: "no-store",
-                    signal: ctrl.signal
-                  });
-                  clearTimeout(timer);
-                  if (!res.ok) {
-                    const msg = await res.text().catch(() => "");
-                    throw new Error("HTTP " + res.status + (msg ? " - " + msg : ""));
+              let fallbackStarted = false;
+              let streamConnected = false;
+
+              function startFallbackPolling() {
+                if (fallbackStarted) return;
+                fallbackStarted = true;
+                let prevUrl = null;
+                let frames = 0;
+                let lastTs = performance.now();
+
+                async function tick() {
+                  const ctrl = new AbortController();
+                  const timer = setTimeout(() => ctrl.abort(), 5000);
+                  try {
+                    const res = await fetch("/frame.jpg?k=" + encodeURIComponent(token) + "&t=" + Date.now(), {
+                      cache: "no-store",
+                      signal: ctrl.signal
+                    });
+                    clearTimeout(timer);
+                    if (!res.ok) throw new Error("HTTP " + res.status);
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    img.onload = () => {
+                      img.style.display = "block";
+                      if (prevUrl) URL.revokeObjectURL(prevUrl);
+                      prevUrl = url;
+                    };
+                    img.src = url;
+                    frames++;
+                    const now = performance.now();
+                    if (now - lastTs >= 1000) {
+                      const fps = Math.round((frames * 1000) / (now - lastTs));
+                      badge.textContent = "CANLI • " + fps + " FPS";
+                      badge.style.color = "#7CFC00";
+                      frames = 0;
+                      lastTs = now;
+                    }
+                    setTimeout(tick, 90);
+                  } catch (e) {
+                    clearTimeout(timer);
+                    badge.textContent = "Yeniden baglaniyor...";
+                    badge.style.color = "#FFA500";
+                    setTimeout(tick, 1000);
                   }
-                  const blob = await res.blob();
-                  const url = URL.createObjectURL(blob);
-                  img.onload = () => {
-                    img.style.display = "block";
-                    if (prevUrl) URL.revokeObjectURL(prevUrl);
-                    prevUrl = url;
-                  };
-                  img.src = url;
-                  badge.textContent = "CANLI";
-                  badge.style.color = "#7CFC00";
-                  setTimeout(tick, 600);
-                } catch (e) {
-                  clearTimeout(timer);
-                  badge.textContent = "Bekleniyor: " + (e.message || "baglanti");
-                  badge.style.color = "#FFA500";
-                  setTimeout(tick, 1500);
                 }
+                tick();
               }
-              tick();
+
+              // 1. Öncelik: Kesintisiz MJPEG akışı
+              img.onload = () => {
+                if (!fallbackStarted) {
+                  streamConnected = true;
+                  img.style.display = "block";
+                  badge.textContent = "CANLI • HD Akis";
+                  badge.style.color = "#7CFC00";
+                }
+              };
+              img.onerror = () => startFallbackPolling();
+              img.src = "/stream.mjpg?k=" + encodeURIComponent(token) + "&t=" + Date.now();
+
+              // Tünel MJPEG'i tamponlarsa 2.5 sn içinde otomatik hızlı kare moduna geç
+              setTimeout(() => {
+                if (!streamConnected) startFallbackPolling();
+              }, 2500);
             </script>
           </body>
           </html>
           """
 
           class Handler(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+
               def log_message(self, format, *args):
                   return
 
@@ -372,6 +392,7 @@ jobs:
                   if parsed.path == "/health":
                       self.send_response(200)
                       self.send_header("Content-Type", "text/plain")
+                      self.send_header("Content-Length", "2")
                       self.send_header("Connection", "close")
                       self.end_headers()
                       self.wfile.write(b"ok")
@@ -379,13 +400,44 @@ jobs:
 
                   if not self._authorized(query):
                       self.send_response(403)
+                      self.send_header("Content-Length", "9")
                       self.send_header("Connection", "close")
                       self.end_headers()
                       self.wfile.write(b"Forbidden")
                       return
 
+                  if parsed.path == "/stream.mjpg":
+                      self.send_response(200)
+                      self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                      self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                      self.send_header("X-Accel-Buffering", "no")
+                      self.send_header("Connection", "close")
+                      self.end_headers()
+                      last_sent = -1
+                      try:
+                          while True:
+                              with frame_cond:
+                                  if frame_seq == last_sent:
+                                      frame_cond.wait(timeout=2.0)
+                                  data = latest_frame
+                                  seq = frame_seq
+                              if not data or seq == last_sent:
+                                  continue
+                              last_sent = seq
+                              header = (
+                                  b"--frame\r\n"
+                                  b"Content-Type: image/jpeg\r\n"
+                                  + f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
+                              )
+                              self.wfile.write(header)
+                              self.wfile.write(data)
+                              self.wfile.write(b"\r\n")
+                              self.wfile.flush()
+                      except Exception:
+                          return
+
                   if parsed.path == "/frame.jpg":
-                      with frame_lock:
+                      with frame_cond:
                           data = latest_frame
                           err = last_error
                       if not data:
@@ -446,7 +498,6 @@ jobs:
 
             TUNNEL_URL=""
 
-            # 1. Yöntem: Cloudflare Quick Tunnel (HTTP/2 ile)
             ./bin/cloudflared tunnel --protocol http2 --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
             CF_PID=$!
             PIDS="$PIDS $CF_PID"
@@ -463,7 +514,6 @@ jobs:
               sleep 1
             done
 
-            # 2. Yedek: localhost.run
             if [ -z "$TUNNEL_URL" ]; then
               echo "[*] Cloudflare tüneli yanıt vermedi, localhost.run deneniyor..."
               mkfifo /tmp/lhr_in
@@ -485,7 +535,6 @@ jobs:
               done
             fi
 
-            # 3. Yedek: Pinggy
             if [ -z "$TUNNEL_URL" ]; then
               echo "[*] localhost.run yanıt vermedi, Pinggy deneniyor..."
               mkfifo /tmp/pinggy_in
