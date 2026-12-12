@@ -30,8 +30,6 @@ MAX_THINK_SEC = parse_float_env("MAX_THINK_SEC", 5.5)
 if MAX_THINK_SEC < MIN_THINK_SEC:
     MIN_THINK_SEC, MAX_THINK_SEC = MAX_THINK_SEC, MIN_THINK_SEC
 
-# Profil bazlı Stockfish + Boltzmann sıcaklık ayarları
-# temp büyüdükçe hamle seçimi daha çeşitli ve insansı hatalara açık olur
 ACCURACY_CONFIGS = {
     "60-70": {"depth": 4, "multipv": 5, "max_cp_loss": 310, "temp": 140.0, "book_prob": 0.70},
     "70-80": {"depth": 6, "multipv": 4, "max_cp_loss": 195, "temp": 85.0,  "book_prob": 0.85},
@@ -39,7 +37,6 @@ ACCURACY_CONFIGS = {
     "90-95": {"depth": 11, "multipv": 2, "max_cp_loss": 55, "temp": 22.0,  "book_prob": 0.92},
 }
 
-# Yaygın insan açılış repertuvarı (her maç aynı hamleleri tekrarlamamak için)
 OPENING_BOOK: dict[tuple[str, ...], list[str]] = {
     (): ["e2e4", "d2d4", "g1f3", "c2c4"],
     ("e2e4",): ["e7e5", "c7c5", "e7e6", "c7c6", "d7d5"],
@@ -81,7 +78,6 @@ class HumanMouse:
         if dist < 2:
             return
 
-        # Mesafeye göre adım sayısı ve eğri bombesi
         steps = max(12, min(42, int(dist / random.uniform(14.0, 22.0))))
         dx, dy = tx - x0, ty - y0
         perp_x, perp_y = -dy, dx
@@ -97,13 +93,11 @@ class HumanMouse:
 
         for i in range(1, steps + 1):
             t = i / steps
-            # Ease-in-out hız profili (başta ve sonda yavaş, ortada hızlı)
             u = t * t * (3.0 - 2.0 * t)
             inv = 1.0 - u
             px = (inv**3) * x0 + 3 * (inv**2) * u * cx1 + 3 * inv * (u**2) * cx2 + (u**3) * tx
             py = (inv**3) * y0 + 3 * (inv**2) * u * cy1 + 3 * inv * (u**2) * cy2 + (u**3) * ty
 
-            # İnsan eli mikro titremesi (son adımda sıfır)
             if i < steps:
                 px += random.gauss(0.0, 0.8)
                 py += random.gauss(0.0, 0.8)
@@ -131,7 +125,6 @@ class HumanMouse:
         self.page.mouse.up()
 
     def idle_drift(self, board_box: dict | None):
-        """Rakip düşünürken ara sıra fareyi tahta civarında hafifçe gezdirir."""
         if not board_box or random.random() > 0.25:
             return
         tx = board_box["x"] + board_box["width"] * random.uniform(0.15, 0.85)
@@ -140,7 +133,6 @@ class HumanMouse:
 
 
 def square_to_human_coords(square_name: str, board_box: dict, is_black: bool) -> tuple[float, float]:
-    """Karenin tam ortası yerine normal dağılımlı doğal bir noktaya koordinat üretir."""
     file_idx = ord(square_name[0]) - ord('a')
     rank_idx = int(square_name[1]) - 1
 
@@ -163,10 +155,6 @@ def square_to_human_coords(square_name: str, board_box: dict, is_black: bool) ->
 
 
 def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[chess.Move, str]:
-    """
-    İnsan benzeri hamle seçer.
-    Dönüş: (move, tag) -> tag: 'forced' | 'book' | 'recapture' | 'mate' | 'normal'
-    """
     legal_moves = list(board.legal_moves)
     if len(legal_moves) == 1:
         return legal_moves[0], "forced"
@@ -175,7 +163,6 @@ def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[c
     if not cfg:
         return engine.play(board, chess.engine.Limit(time=0.45)).move, "normal"
 
-    # 1) Açılış repertuvarı kontrolü
     history_key = tuple(m.uci() for m in board.move_stack)
     if history_key in OPENING_BOOK and random.random() < cfg["book_prob"]:
         book_moves = [chess.Move.from_uci(u) for u in OPENING_BOOK[history_key]]
@@ -183,7 +170,6 @@ def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[c
         if valid_book:
             return random.choice(valid_book), "book"
 
-    # 2) Çoklu aday analizi
     multipv = min(cfg["multipv"], len(legal_moves))
     infos = engine.analyse(board, chess.engine.Limit(depth=cfg["depth"]), multipv=multipv)
     if not isinstance(infos, list):
@@ -204,11 +190,9 @@ def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[c
     candidates.sort(key=lambda item: item[1], reverse=True)
     best_move, best_cp = candidates[0]
 
-    # 3) 1-2 hamlede net mat varsa kaçırma
     if best_cp >= 9998:
         return best_move, "mate"
 
-    # 4) Bariz geri alış (recapture) kontrolü
     if board.move_stack:
         last_move = board.move_stack[-1]
         for cand_move, cand_cp in candidates:
@@ -216,7 +200,6 @@ def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[c
                 if (best_cp - cand_cp) <= 45 and random.random() < 0.85:
                     return cand_move, "recapture"
 
-    # 5) Boltzmann / Softmax olasılık dağılımı (maç içi form dalgalanmasıyla)
     eff_temp = max(12.0, cfg["temp"] * form_factor)
     eff_max_loss = int(cfg["max_cp_loss"] * form_factor)
 
@@ -230,7 +213,6 @@ def choose_human_move(engine, board: chess.Board, form_factor: float) -> tuple[c
 
 
 def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None) -> float:
-    """Hamle tipine, pozisyon karmaşıklığına ve kalan saate göre doğal düşünme süresi üretir."""
     ply = len(board.move_stack)
 
     if tag == "forced":
@@ -242,17 +224,14 @@ def compute_think_time(board: chess.Board, tag: str, remaining_sec: float | None
     elif tag == "mate":
         delay = random.uniform(0.45, 1.35)
     else:
-        # Normal hamlede hafif sola çarpık (insan dağılımına yakın) üçgen dağılım
         mode = MIN_THINK_SEC + (MAX_THINK_SEC - MIN_THINK_SEC) * 0.35
         delay = random.triangular(MIN_THINK_SEC, MAX_THINK_SEC, mode)
 
-        # Karmaşık oyun ortası pozisyonlarında ara sıra uzun düşünme molası (%14 olasılık)
         legal_cnt = len(list(board.legal_moves))
         if ply >= 12 and legal_cnt >= 22 and random.random() < 0.14:
             delay *= random.uniform(1.6, 2.6)
             delay = min(delay, MAX_THINK_SEC * 2.8)
 
-    # Kalan saate göre otomatik hızlanma (zaman sıkışması)
     if remaining_sec is not None:
         if remaining_sec < 25:
             delay = min(delay, random.uniform(0.25, 0.75))
@@ -312,14 +291,12 @@ def sync_board_with_dom(dom_pieces: dict[int, str], board: chess.Board) -> bool:
     if dom_pieces == board_to_piece_map(board):
         return True
 
-    # 1 yarım hamle
     for move in board.legal_moves:
         board.push(move)
         if board_to_piece_map(board) == dom_pieces:
             return True
         board.pop()
 
-    # 2 yarım hamle (hızlı premove)
     for m1 in list(board.legal_moves):
         board.push(m1)
         for m2 in board.legal_moves:
@@ -459,7 +436,6 @@ class BaseSiteAdapter:
 
         before = self.get_pieces()
 
-        # İnsansı çeşitlilik: %70 tıklayarak, %30 sürükle-bırak
         use_drag = random.random() < 0.30
         if use_drag:
             self.mouse.drag_to(x1, y1, x2, y2)
@@ -471,7 +447,6 @@ class BaseSiteAdapter:
         self.handle_promotion(promotion, is_black, x2, y2)
         time.sleep(0.45)
 
-        # İlk yöntem algılanmadıysa diğer yöntemi yedek olarak dene
         after = self.get_pieces()
         if before and after == before:
             if use_drag:
@@ -668,7 +643,7 @@ class ChessComAdapter(BaseSiteAdapter):
             print(f"[*] Chess.com giriş denemesi {attempt}/3...")
             self.ensure_credentials()
             login_btn = find_first_visible(self.page, [
-                "#login", "button[type='submit']", "button[data-cy='login']", "form button.cc-button-primary"
+                "#login", "button[type='submit']", "button[data-cy='login']", "form button[class*='primary']"
             ])
             time.sleep(1.2)
             if self.has_turnstile_widget() and not self.is_turnstile_solved():
@@ -686,14 +661,82 @@ class ChessComAdapter(BaseSiteAdapter):
         self.page.screenshot(path="debug_login_error.png")
         raise RuntimeError("Chess.com girişi tamamlanamadı.")
 
+    def find_green_sidebar_button_box(self) -> dict | None:
+        """Dilden ve CSS sınıfından bağımsız olarak sağ paneldeki ana yeşil başlat butonunu bulur."""
+        return safe_evaluate(self.page, """
+        () => {
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
+            const buttons = Array.from(document.querySelectorAll('button'));
+            for (const b of buttons) {
+                if (b.disabled) continue;
+                const r = b.getBoundingClientRect();
+                if (r.width < 140 || r.height < 36 || r.left < minLeft) continue;
+                const bg = getComputedStyle(b).backgroundColor || '';
+                const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                if (m) {
+                    const R = parseInt(m[1], 10);
+                    const G = parseInt(m[2], 10);
+                    const B = parseInt(m[3], 10);
+                    if (G > R + 15 && G > B + 20 && G >= 110) {
+                        return { x: r.left, y: r.top, width: r.width, height: r.height, text: (b.innerText || '').trim() };
+                    }
+                }
+            }
+            return null;
+        }
+        """, default=None)
+
+    def click_start_play_button(self, timeout_sec: float = 10.0) -> bool:
+        """Sağ paneldeki 'Oyunu Başlatın / Start Game' butonunu bulup insansı şekilde tıklar."""
+        sels = [
+            "button[data-cy='new-game-index-play']",
+            ".create-game-component button[class*='primary']",
+            ".new-game-index-component button[class*='primary']",
+            ".quick-play-component button[class*='primary']",
+            "#board-layout-sidebar button[class*='primary']",
+            ".board-layout-sidebar button[class*='primary']",
+            "button:has-text('Oyunu Başlatın')",
+            "button:has-text('Start Game')",
+            "button.ui_v5-button-primary",
+            "button.cc-button-primary",
+        ]
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            # 1) Öncelik: dilden ve sınıf adından bağımsız yeşil sağ panel butonu
+            green_box = self.find_green_sidebar_button_box()
+            if green_box:
+                print(f"[*] Yeşil başlat butonu bulundu: '{green_box.get('text', '')}'")
+                tx = green_box["x"] + green_box["width"] * random.uniform(0.32, 0.68)
+                ty = green_box["y"] + green_box["height"] * random.uniform(0.32, 0.68)
+                self.mouse.click_at(tx, ty)
+                return True
+
+            # 2) Yedek: bilinen seçiciler
+            for sel in sels:
+                try:
+                    loc = self.page.locator(sel).first
+                    if loc.is_visible(timeout=200):
+                        box = loc.bounding_box()
+                        if box and box["width"] >= 100:
+                            print(f"[*] Başlat butonu seçiciyle bulundu: {sel}")
+                            tx = box["x"] + box["width"] * random.uniform(0.32, 0.68)
+                            ty = box["y"] + box["height"] * random.uniform(0.32, 0.68)
+                            self.mouse.click_at(tx, ty)
+                            return True
+                except Exception:
+                    pass
+            time.sleep(0.35)
+        return False
+
     def handle_blocking_modal(self) -> bool:
         if self.is_game_over():
             return False
         for sel in [
-            "[role='dialog'] button.cc-button-primary",
-            ".cc-modal-body button.cc-button-primary",
-            ".cc-modal-component button.cc-button-primary",
-            ".modal-container-component button.cc-button-primary",
+            "[role='dialog'] button[class*='primary']",
+            ".cc-modal-body button[class*='primary']",
+            ".cc-modal-component button[class*='primary']",
+            ".modal-container-component button[class*='primary']",
         ]:
             try:
                 btn = self.page.locator(sel).first
@@ -702,6 +745,7 @@ class ChessComAdapter(BaseSiteAdapter):
                     if btn.is_visible(timeout=500):
                         time.sleep(0.4)
                         btn.click(timeout=3000)
+                        print(f"[+] Açılır onay penceresi kabul edildi ({sel}).")
                         time.sleep(2)
                         return True
             except Exception:
@@ -714,19 +758,19 @@ class ChessComAdapter(BaseSiteAdapter):
             cur = self.page.url
             if "/game/live/" in cur and cur != prev_game_url and not self.is_game_over():
                 return True
+
+            # Sağ panelde yeşil başlatma butonu hâlâ görünüyorsa maç başlamamıştır
+            if self.find_green_sidebar_button_box():
+                time.sleep(0.4)
+                continue
+
             started = safe_evaluate(self.page, """
             () => {
-                const startSels = [
-                    'button[data-cy="new-game-index-play"]',
-                    '.create-game-component button.cc-button-primary',
-                    '.new-game-index-component button.cc-button-primary'
-                ];
-                for (const s of startSels) {
-                    const el = document.querySelector(s);
-                    if (el && el.getBoundingClientRect().width > 0) return false;
-                }
                 if (document.querySelector('.game-over-modal-content, .game-over-header-component')) return false;
-                return !!document.querySelector('.clock-player-turn, .resign-button-component, [data-cy="resign-button"]');
+                return !!document.querySelector(
+                    '.clock-player-turn, .clock-running, .resign-button-component, ' +
+                    '[data-cy="resign-button"], .abort-button-component'
+                );
             }
             """, default=False)
             if started and (not prev_game_url or cur != prev_game_url or "/play/online" in cur):
@@ -740,33 +784,23 @@ class ChessComAdapter(BaseSiteAdapter):
         time.sleep(2.5)
         self.pass_cf_if_needed()
 
-        play_sels = [
-            "button[data-cy='new-game-index-play']",
-            ".create-game-component button.cc-button-primary",
-            ".new-game-index-component button.cc-button-primary",
-            ".quick-play-component button.cc-button-primary",
-            "#board-layout-sidebar button.cc-button-primary",
-            "button.cc-button-primary",
-        ]
-        try:
-            play_btn = find_first_visible(self.page, play_sels, timeout_ms=7000)
-        except RuntimeError:
+        if not self.click_start_play_button(timeout_sec=8.0):
+            print("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
             try:
                 find_first_visible(self.page, ["[data-tab='newGame']", "a[href*='/play/online/new']"], timeout_ms=4000).click()
                 time.sleep(1.5)
             except Exception:
                 self.page.goto("https://www.chess.com/play/online/new", wait_until="domcontentloaded", timeout=30000)
                 time.sleep(2.0)
-            play_btn = find_first_visible(self.page, play_sels, timeout_ms=10000)
 
-        play_btn.click()
+            if not self.click_start_play_button(timeout_sec=10.0):
+                self.page.screenshot(path="debug_no_play_button.png")
+                raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
+
         time.sleep(1.5)
         if self.handle_blocking_modal():
             time.sleep(1.5)
-            try:
-                find_first_visible(self.page, play_sels, timeout_ms=4000).click()
-            except Exception:
-                pass
+            self.click_start_play_button(timeout_sec=4.0)
 
         print("[*] Rakip bekleniyor...")
         if not self.wait_game_start(prev_game_url, timeout_sec=60):
@@ -1042,7 +1076,6 @@ class LichessAdapter(BaseSiteAdapter):
 def play_single_game(adapter: BaseSiteAdapter, engine):
     my_color = adapter.detect_player_color()
     is_black = (my_color == chess.BLACK)
-    # Her maçta küçük bir performans dalgalanması (0.85 - 1.15 arası)
     form_factor = random.uniform(0.85, 1.15)
     print(f"[*] Rengimiz: {'Siyah' if is_black else 'Beyaz'} | Maç form katsayısı: {form_factor:.2f}")
 
@@ -1083,7 +1116,6 @@ def play_single_game(adapter: BaseSiteAdapter, engine):
             if sync_board_with_dom(adapter.get_pieces(), board):
                 last_move_count = len(board.move_stack)
         else:
-            # Rakip düşünürken ara sıra doğal fare hareketi
             if time.time() - last_idle_check > random.uniform(4.0, 9.0):
                 last_idle_check = time.time()
                 try:
@@ -1127,7 +1159,6 @@ def main():
                 print(f"\n========== MAÇ {game_idx}/{MAX_GAMES} ==========")
                 prev_url = adapter.start_new_game(prev_game_url=prev_url)
                 play_single_game(adapter, engine)
-                # Maçlar arasında insan gibi rastgele mola
                 if game_idx < MAX_GAMES:
                     pause = random.uniform(6.0, 16.0)
                     print(f"[*] Sonraki maç öncesi {pause:.1f}s bekleniyor...")
