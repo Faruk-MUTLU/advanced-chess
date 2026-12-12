@@ -639,7 +639,10 @@ def parse_game_over_details(
     outcome = "Bitti"
     winner_color: chess.Color | None = None
 
-    if any(k in combined for k in ("abort", "iptal", "abgebrochen", "annul", "cancelad", "отменен")):
+    if any(k in combined for k in (
+        "abort", "iptal", "abgebrochen", "annul", "cancelad", "отменен",
+        "didn't move", "did not move", "hamle yapmad"
+    )):
         outcome = "İptal"
     elif (
         "½-½" in combined
@@ -967,7 +970,7 @@ def find_first_visible(page, selectors: list[str], timeout_ms: int = 15000):
 def parse_clock_text(text: str | None) -> tuple[float | None, str]:
     if not text:
         return None, "--:--"
-    cleaned = text.strip().replace("\n", "")
+    cleaned = re.sub(r"\s+", "", text)
     m = re.search(r"(\d+):(\d+(?:\.\d+)?)", cleaned)
     if not m:
         return None, "--:--"
@@ -1112,7 +1115,6 @@ class BaseSiteAdapter:
 
         return safe_evaluate(self.page, """
         () => {
-            // 1) cf-turnstile-response input'unun kapsayıcı kutusunu bul
             const inp = document.querySelector('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
             if (inp) {
                 let el = inp.parentElement;
@@ -1125,7 +1127,6 @@ class BaseSiteAdapter:
                 }
             }
 
-            // 2) Standart Turnstile boyutlarına (~300x65) sahip iframe/div tara
             for (const el of document.querySelectorAll('iframe, div')) {
                 const r = el.getBoundingClientRect();
                 if (r.width >= 240 && r.width <= 360 && r.height >= 55 && r.height <= 95 && r.top > 80) {
@@ -1136,7 +1137,6 @@ class BaseSiteAdapter:
                 }
             }
 
-            // 3) Kapalı Shadow DOM yedeği: tam sayfa Cloudflare açıklama metninin hemen altı
             for (const el of document.querySelectorAll('p, div, span')) {
                 const txt = (el.innerText || '').trim().toLowerCase();
                 if (txt.includes('verifies you are not a bot') && el.children.length === 0) {
@@ -1736,8 +1736,23 @@ class LichessAdapter(BaseSiteAdapter):
         self.env_cookies = (os.getenv("LICHESS_COOKIES") or "").strip()
 
     def is_logged_in_dom(self) -> bool:
+        """Yalnızca SIGN IN butonu yokken ve #user_tag görünürken oturum açık kabul eder."""
         return bool(safe_evaluate(self.page, """
-        () => !!document.querySelector('#user_tag, a[href*="/@/"], .dasher .toggle')
+        () => {
+            const url = window.location.href.toLowerCase();
+            if (url.includes('/login')) return false;
+            const authBtns = document.querySelectorAll(
+                'a.signin, .site-buttons a[href*="/login"], a[href*="/signup"]'
+            );
+            for (const el of authBtns) {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return false;
+            }
+            const userTag = document.querySelector('#user_tag');
+            if (!userTag) return false;
+            const r = userTag.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        }
         """, default=False))
 
     def verify_cookie_session(self) -> bool:
@@ -1807,7 +1822,23 @@ class LichessAdapter(BaseSiteAdapter):
             time.sleep(2.0)
 
         self.page.screenshot(path="debug_login_error.png")
-        raise RuntimeError("Lichess girişi tamamlanamadı.")
+        raise RuntimeError("Lichess girişi tamamlanamadı (LICHESS_USERNAME / LICHESS_PASSWORD kontrol edin).")
+
+    def is_in_active_round_dom(self) -> bool:
+        """Lichess'te aktif bir maç sayfasında olup olmadığını URL'den bağımsız DOM ile doğrular."""
+        return bool(safe_evaluate(self.page, """
+        () => {
+            const path = (window.location.pathname || '/').replace(/^\\/+|\\/+$/g, '');
+            if (!path || path === 'login' || path === 'signup' || path.startsWith('lobby')) {
+                return false;
+            }
+            const board = document.querySelector('.round__app cg-board, .main-board cg-board, cg-board');
+            if (!board) return false;
+            const r = board.getBoundingClientRect();
+            if (r.width < 150 || r.height < 150) return false;
+            return !!document.querySelector('.round__app, .rclock-bottom, .rcontrols, rm6');
+        }
+        """, default=False))
 
     def start_new_game(self, prev_game_url: str = "") -> str:
         DASHBOARD.update(status=f"Lichess rakip aranıyor ({TIME_CONTROL})...", status_tone="", game_url="", last_move_meta="--")
@@ -1830,16 +1861,12 @@ class LichessAdapter(BaseSiteAdapter):
             if self.is_cf_interstitial():
                 self.pass_cf_if_needed()
             cur = self.page.url
-            if re.match(r"^https://lichess\.org/[A-Za-z0-9]{8,12}(?:/.*)?$", cur) and cur != prev_game_url:
-                try:
-                    if self.page.locator("cg-board").first.is_visible(timeout=500):
-                        time.sleep(1.0)
-                        dismiss_popups_and_banners(self.page, self.is_game_over)
-                        log(f"[+] Lichess maçı başladı: {cur}")
-                        return cur
-                except Exception:
-                    pass
-            time.sleep(0.4)
+            if cur != prev_game_url and self.is_in_active_round_dom():
+                time.sleep(0.8)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
+                log(f"[+] Lichess maçı başladı: {cur}")
+                return cur
+            time.sleep(0.35)
 
         self.page.screenshot(path="debug_after_play_click.png")
         raise RuntimeError(f"Lichess eşleşme zaman aşımı: {self.page.url}")
@@ -1847,20 +1874,26 @@ class LichessAdapter(BaseSiteAdapter):
     def detect_player_color(self) -> chess.Color:
         is_black = safe_evaluate(self.page, """
         () => {
-            const wrap = document.querySelector('.cg-wrap');
-            return wrap ? wrap.classList.contains('orientation-black') : false;
+            const wrap = document.querySelector('.round__app .cg-wrap, .main-board .cg-wrap, .cg-wrap');
+            if (wrap) {
+                if (wrap.classList.contains('orientation-black')) return true;
+                if (wrap.classList.contains('orientation-white')) return false;
+            }
+            const ranks = document.querySelector('coords.ranks');
+            if (ranks && ranks.classList.contains('black')) return true;
+            return false;
         }
         """, default=False)
         return chess.BLACK if is_black else chess.WHITE
 
     def get_board_box(self) -> dict | None:
-        return self.page.locator("cg-board").first.bounding_box()
+        return self.page.locator(".round__app cg-board, .main-board cg-board, cg-board").first.bounding_box()
 
     def get_pieces(self) -> dict[int, str]:
         raw = safe_evaluate(self.page, """
         () => {
-            const wrap = document.querySelector('.cg-wrap');
-            const board = document.querySelector('cg-board');
+            const wrap = document.querySelector('.round__app .cg-wrap, .main-board .cg-wrap, .cg-wrap');
+            const board = document.querySelector('.round__app cg-board, .main-board cg-board, cg-board');
             if (!wrap || !board) return [];
             const isBlack = wrap.classList.contains('orientation-black');
             const rect = board.getBoundingClientRect();
@@ -1869,7 +1902,7 @@ class LichessAdapter(BaseSiteAdapter):
             const sqH = rect.height / 8.0;
             const out = [];
             for (const p of board.querySelectorAll('piece')) {
-                if (p.classList.contains('ghost')) continue;
+                if (p.classList.contains('ghost') || p.classList.contains('fading')) continue;
                 const r = p.getBoundingClientRect();
                 if (!r.width || !r.height) continue;
                 const col = Math.floor((r.left + r.width / 2.0 - rect.left) / sqW);
@@ -1937,10 +1970,10 @@ class LichessAdapter(BaseSiteAdapter):
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
             };
-            const resWrap = document.querySelector('.rcontrols .result-wrap');
-            const statusEl = document.querySelector('.rcontrols .status, .rcontrols .result-wrap .status');
-            const resultEl = document.querySelector('.rcontrols .result-wrap .result');
-            const followUp = document.querySelector('.rcontrols .follow-up, .rcontrols .rematch, .rcontrols a.new-opponent');
+            const resWrap = document.querySelector('.rcontrols .result-wrap, .round__app .result-wrap');
+            const statusEl = document.querySelector('.rcontrols .status, .result-wrap .status, .round__app .status');
+            const resultEl = document.querySelector('.rcontrols .result-wrap .result, .result-wrap .result');
+            const followUp = document.querySelector('.rcontrols .follow-up, .follow-up, .rcontrols .rematch, a.new-opponent');
 
             const result = resultEl ? (resultEl.innerText || '').trim() : '';
             const subtitle = statusEl ? (statusEl.innerText || '').trim() : '';
