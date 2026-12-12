@@ -1,0 +1,264 @@
+name: Chess Bot (Multi-Site)
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Satranç sitesi'
+        required: true
+        default: 'chess.com' # AUTO_DEFAULT_SITE
+        type: choice
+        options:
+          - 'chess.com'
+          - 'lichess.org'
+      time_control:
+        description: 'Maç süresi (Lichess için: 10+0, 5+0, 3+0, 3+2)'
+        required: false
+        default: '10+0' # AUTO_DEFAULT_TIME_CONTROL
+        type: choice
+        options:
+          - '10+0'
+          - '10+5'
+          - '5+0'
+          - '5+3'
+          - '3+0'
+          - '3+2'
+      max_games:
+        description: 'Oynanacak maç sayısı'
+        required: false
+        default: '1' # AUTO_DEFAULT_MAX_GAMES
+        type: string
+      accuracy_profile:
+        description: 'Hedef doğruluk / insan seviyesi (%)'
+        required: true
+        default: '70-80' # AUTO_DEFAULT_ACCURACY
+        type: choice
+        options:
+          - '60-70'
+          - '70-80'
+          - '80-90'
+          - '90-95'
+          - '99 (Tam Güç)'
+      min_think_sec:
+        description: 'Normal hamle min. süre (saniye)'
+        required: false
+        default: '1.5' # AUTO_DEFAULT_MIN_THINK
+        type: string
+      max_think_sec:
+        description: 'Normal hamle maks. süre (saniye)'
+        required: false
+        default: '5.5' # AUTO_DEFAULT_MAX_THINK
+        type: string
+      live_view:
+        description: 'Canlı ekran izleme linki oluştur (noVNC)'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  run-chess-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Depo dosyalarını al
+        uses: actions/checkout@v4
+
+      - name: Yeni ayarları varsayılan olarak kaydet (WORKFLOW_PAT varsa)
+        continue-on-error: true
+        env:
+          WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
+          SITE: ${{ inputs.site }}
+          TIME_CONTROL: ${{ inputs.time_control }}
+          MAX_GAMES: ${{ inputs.max_games }}
+          ACCURACY_PROFILE: ${{ inputs.accuracy_profile }}
+          MIN_THINK_SEC: ${{ inputs.min_think_sec }}
+          MAX_THINK_SEC: ${{ inputs.max_think_sec }}
+        run: |
+          if [ -n "$WORKFLOW_PAT" ]; then
+            python3 - <<'EOF'
+          import os, re
+
+          path = ".github/workflows/run-bot.yml"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          replacements = {
+              "AUTO_DEFAULT_SITE": os.environ.get("SITE", "").strip(),
+              "AUTO_DEFAULT_TIME_CONTROL": os.environ.get("TIME_CONTROL", "").strip(),
+              "AUTO_DEFAULT_MAX_GAMES": os.environ.get("MAX_GAMES", "").strip(),
+              "AUTO_DEFAULT_ACCURACY": os.environ.get("ACCURACY_PROFILE", "").strip(),
+              "AUTO_DEFAULT_MIN_THINK": os.environ.get("MIN_THINK_SEC", "").strip().replace(",", "."),
+              "AUTO_DEFAULT_MAX_THINK": os.environ.get("MAX_THINK_SEC", "").strip().replace(",", "."),
+          }
+
+          new_text = text
+          for tag, val in replacements.items():
+              if val and "'" not in val and "\n" not in val:
+                  new_text = re.sub(
+                      rf"(default:\s*)'[^']*'(\s*#\s*{tag})",
+                      lambda m, v=val: f"{m.group(1)}'{v}'{m.group(2)}",
+                      new_text,
+                  )
+
+          if new_text != text:
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(new_text)
+          EOF
+            if ! git diff --quiet .github/workflows/run-bot.yml; then
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git config --unset-all http.https://github.com/.extraheader || true
+              git add .github/workflows/run-bot.yml
+              git commit -m "chore: varsayılan bot ayarlarını güncelle [skip ci]"
+              git push "https://x-access-token:${WORKFLOW_PAT}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
+            fi
+          fi
+
+      - name: Kayıtlı oturumları geri yükle
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            session_cookies_chesscom.json
+            session_cookies_lichess.json
+          key: chess-sessions-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            chess-sessions-v2-
+
+      - name: Python 3.11 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Python paketlerini, Stockfish ve tünel önbelleğini yükle
+        uses: actions/cache@v4
+        with:
+          path: |
+            .venv
+            bin/stockfish
+            bin/cloudflared
+          key: chess-env-v2-${{ runner.os }}-py311-${{ hashFiles('requirements.txt') }}
+
+      - name: Eksik bileşenleri kontrol et
+        env:
+          LIVE_VIEW: ${{ inputs.live_view }}
+        run: |
+          set -e
+          if [ ! -x ".venv/bin/python" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -r requirements.txt
+          fi
+
+          mkdir -p bin
+          if [ ! -x "bin/stockfish" ] || ! printf "quit\n" | ./bin/stockfish >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y stockfish
+            cp /usr/games/stockfish bin/stockfish
+            chmod +x bin/stockfish
+          fi
+
+          if ! command -v Xvfb >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            .venv/bin/patchright install chrome
+          fi
+
+          if [ "$LIVE_VIEW" = "true" ]; then
+            if ! command -v x11vnc >/dev/null 2>&1 || [ ! -d "/usr/share/novnc" ]; then
+              sudo apt-get update
+              sudo apt-get install -y x11vnc novnc websockify
+            fi
+            if [ ! -x "bin/cloudflared" ]; then
+              curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o bin/cloudflared
+              chmod +x bin/cloudflared
+            fi
+          fi
+
+      - name: Botu sanal ekranda çalıştır
+        env:
+          SITE: ${{ inputs.site }}
+          TIME_CONTROL: ${{ inputs.time_control }}
+          CHESS_USERNAME: ${{ secrets.CHESS_USERNAME }}
+          CHESS_PASSWORD: ${{ secrets.CHESS_PASSWORD }}
+          CHESS_COOKIES: ${{ secrets.CHESS_COOKIES }}
+          LICHESS_USERNAME: ${{ secrets.LICHESS_USERNAME }}
+          LICHESS_PASSWORD: ${{ secrets.LICHESS_PASSWORD }}
+          LICHESS_COOKIES: ${{ secrets.LICHESS_COOKIES }}
+          STOCKFISH_PATH: ${{ github.workspace }}/bin/stockfish
+          MAX_GAMES: ${{ inputs.max_games }}
+          ACCURACY_PROFILE: ${{ inputs.accuracy_profile }}
+          MIN_THINK_SEC: ${{ inputs.min_think_sec }}
+          MAX_THINK_SEC: ${{ inputs.max_think_sec }}
+          LIVE_VIEW: ${{ inputs.live_view }}
+        run: |
+          set -e
+          cleanup() {
+            kill $(jobs -p) 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb.log 2>&1 &
+          export DISPLAY=:99
+          sleep 2
+
+          if [ "$LIVE_VIEW" = "true" ]; then
+            VNC_PASS=$(python3 -c "import secrets, string; print(''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))")
+            x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -viewonly -passwd "$VNC_PASS" >/tmp/x11vnc.log 2>&1 &
+            websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 >/tmp/websockify.log 2>&1 &
+            sleep 1
+
+            ./bin/cloudflared tunnel --protocol http2 --url http://127.0.0.1:6080 --no-autoupdate >/tmp/cloudflared.log 2>&1 &
+            TUNNEL_URL=""
+            for i in $(seq 1 15); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then
+                break
+              fi
+              sleep 1
+            done
+
+            if [ -z "$TUNNEL_URL" ]; then
+              echo "[*] Cloudflare tüneli yanıt vermedi, yedek tünel (localhost.run) deneniyor..."
+              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 80:127.0.0.1:6080 nokey@localhost.run </dev/null >/tmp/lhr.log 2>&1 &
+              for i in $(seq 1 15); do
+                TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
+                if [ -n "$TUNNEL_URL" ]; then
+                  break
+                fi
+                sleep 1
+              done
+            fi
+
+            if [ -n "$TUNNEL_URL" ]; then
+              echo "================================================================"
+              echo "CANLI EKRAN LINKI: ${TUNNEL_URL}/vnc.html?autoconnect=true&resize=scale"
+              echo "VNC SIFRESI      : ${VNC_PASS}"
+              echo "================================================================"
+            else
+              echo "[!] Canli ekran linki olusturulamadi."
+            fi
+          fi
+
+          .venv/bin/python -u bot.py
+
+      - name: Güncel oturumları kaydet
+        if: always() && (hashFiles('session_cookies_chesscom.json') != '' || hashFiles('session_cookies_lichess.json') != '')
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            session_cookies_chesscom.json
+            session_cookies_lichess.json
+          key: chess-sessions-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Ekran görüntülerini kaydet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots
+          path: debug_*.png
+          if-no-files-found: ignore
