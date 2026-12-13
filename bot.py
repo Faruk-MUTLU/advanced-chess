@@ -1620,7 +1620,7 @@ function getGameOverMeta(s) {
     outcome = (parts[0] || "").trim();
     reason = (parts[1] || "").trim();
   }
-  let tone = s.status_tone || "draw";
+  let tone = s.game_over_tone || s.status_tone || "draw";
   let code = s.game_over_reason_code || inferReasonCode(reason || s.status, outcome);
   if (code === "abort") tone = "abort";
   const serverBlack = s.orientation === "black";
@@ -2297,7 +2297,9 @@ class LiveDashboard:
             "game_over_outcome": "",
             "game_over_reason": "",
             "game_over_reason_code": "",
+            "game_over_tone": "",
             "game_over_id": 0,
+            "last_result": None,
             "eval_white_pct": 50.0,
             "eval_text": "0.0",
             "my_name": "",
@@ -2517,6 +2519,7 @@ class LiveDashboard:
             self.state["game_over_outcome"] = ""
             self.state["game_over_reason"] = ""
             self.state["game_over_reason_code"] = ""
+            self.state["game_over_tone"] = ""
             self.state["history"] = [{
                 "fen": chess.STARTING_BOARD_FEN,
                 "uci": "",
@@ -3045,6 +3048,8 @@ class LiveDashboard:
             print(f"[!] GitHub Pages bağlantı hatası: {e}", flush=True)
             return ""
 
+        with self.lock:
+            last_res = dict(self.state["last_result"]) if isinstance(self.state.get("last_result"), dict) else None
         payload_data = {
             "online": online,
             "url": tunnel_url.rstrip("/") if online else "",
@@ -3053,6 +3058,8 @@ class LiveDashboard:
             "controls_require_password": bool(self.control_token),
             "updated_at": int(time.time()),
         }
+        if last_res:
+            payload_data["last_result"] = last_res
         encoded = base64.b64encode(
             (json.dumps(payload_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         ).decode("ascii")
@@ -3083,6 +3090,23 @@ class LiveDashboard:
         if repo_name.lower() == f"{owner.lower()}.github.io":
             return f"https://{owner}.github.io"
         return f"https://{owner}.github.io/{repo_name}"
+
+    def publish_live_state_async(self):
+        """Maç bittiğinde live.json içine son maç sonucunu arka planda yazar."""
+        if not (PANEL_REPO and PANEL_PAT):
+            return
+        with self._tunnel_lock:
+            url = self.active_url
+        if not url or url == "CLOUDFLARE_NAMED_ACTIVE":
+            return
+
+        def _worker():
+            try:
+                self._publish_to_github_pages(url, online=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def stop(self):
         self._stop_event.set()
@@ -6209,6 +6233,23 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         summary = f"{outcome} • {reason}"
         DASHBOARD.record_outcome(outcome)
         next_go_id = int(DASHBOARD.get_config("game_over_id", 0)) + 1
+        with DASHBOARD.lock:
+            last_res_obj = {
+                "id": next_go_id,
+                "finished_at": int(time.time()),
+                "game_idx": int(DASHBOARD.state.get("game_idx") or 1),
+                "max_games": int(DASHBOARD.state.get("max_games") or 1),
+                "outcome": outcome,
+                "reason": reason,
+                "reason_code": reason_code,
+                "tone": tone,
+                "opp_name": str(DASHBOARD.state.get("opp_name") or ""),
+                "opp_rating": str(DASHBOARD.state.get("opp_rating") or ""),
+                "wins": int(DASHBOARD.state.get("wins") or 0),
+                "draws": int(DASHBOARD.state.get("draws") or 0),
+                "losses": int(DASHBOARD.state.get("losses") or 0),
+                "site": str(DASHBOARD.state.get("site") or SITE),
+            }
         DASHBOARD.update(
             status=summary,
             status_tone=tone,
@@ -6216,9 +6257,12 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             game_over_outcome=outcome,
             game_over_reason=reason,
             game_over_reason_code=reason_code,
+            game_over_tone=tone,
             game_over_id=next_go_id,
+            last_result=last_res_obj,
         )
         DASHBOARD.update_board(board, orientation)
+        DASHBOARD.publish_live_state_async()
         log(f"[+] Maç sona erdi -> {summary}")
         try:
             adapter.page.screenshot(path=f"debug_gameover_{int(time.time())}.png")
@@ -6432,6 +6476,11 @@ def main():
             if DASHBOARD.is_stop_requested():
                 DASHBOARD.update(status="Panelden durduruldu", status_tone="draw")
             else:
+                # Son maçın sonuç ekranı ve bildirimi telefona kesin ulaşsın diye tüneli kısa süre açık tut
+                log("[*] Sonuç bildiriminin panele ulaşması için 10s bekleniyor...")
+                end_wait = time.time() + 10.0
+                while time.time() < end_wait and not DASHBOARD.is_stop_requested():
+                    time.sleep(0.5)
                 DASHBOARD.update(status="Tüm maçlar tamamlandı", status_tone="win")
         except Exception as exc:
             DASHBOARD.update(status=f"Hata: {exc}", status_tone="loss")
