@@ -12,7 +12,7 @@ on:
           - 'chess.com'
           - 'lichess.org'
       time_control:
-        description: 'Maç süresi (Lichess için: 10+0, 5+0, 3+0, 3+2)'
+        description: 'Maç süresi (10+0, 5+0, 3+0, 3+2 vb.)'
         required: false
         default: '10+0' # AUTO_DEFAULT_TIME_CONTROL
         type: choice
@@ -54,6 +54,29 @@ on:
         required: false
         default: true
         type: boolean
+      game_mode:
+        description: 'Maç türü (normal / dostluk maçı)'
+        required: false
+        default: 'normal'
+        type: choice
+        options:
+          - 'normal'
+          - 'friend_accept'
+          - 'friend_link'
+          - 'friend_challenge'
+      friend_target:
+        description: 'Dostluk maçı arkadaş kullanıcı adı veya davet linki'
+        required: false
+        default: ''
+        type: string
+      friendly_rated:
+        description: 'Dostluk maçı puanlama (casual = Puansız, rated = Puanlı)'
+        required: false
+        default: 'casual'
+        type: choice
+        options:
+          - 'casual'
+          - 'rated'
 
 jobs:
   run-chess-bot:
@@ -131,7 +154,7 @@ jobs:
           python-version: '3.11'
 
       - name: Python paketlerini, Stockfish ve tünel önbelleğini yükle
-        uses: actions/cache@v4
+        uses: actions/cache/v4
         with:
           path: |
             .venv
@@ -172,7 +195,6 @@ jobs:
             chmod +x bin/cloudflared
           fi
 
-
       - name: Botu sanal ekranda çalıştır
         env:
           CHESS_USERNAME: ${{ secrets.CHESS_USERNAME }}
@@ -197,6 +219,9 @@ jobs:
           MIN_THINK_SEC: ${{ inputs.min_think_sec }}
           MAX_THINK_SEC: ${{ inputs.max_think_sec }}
           LIVE_VIEW: ${{ inputs.live_view }}
+          GAME_MODE: ${{ inputs.game_mode }}
+          FRIEND_TARGET: ${{ inputs.friend_target }}
+          FRIENDLY_RATED: ${{ inputs.friendly_rated }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" .venv/bin/python -u bot.py
 
       - name: Güncel oturumları kaydet
