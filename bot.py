@@ -223,6 +223,124 @@ DASHBOARD_HTML = r"""<!doctype html>
   .ctrl-msg{font-size:11px;min-height:15px;color:var(--muted)}
   .ctrl-msg.ok{color:#86efac}
   .ctrl-msg.err{color:#fca5a5}
+
+  /* ===== ESTETİK DETAYLAR & MAÇ SONU ANİMASYONLARI ===== */
+  .board-wrap{transition:box-shadow .35s ease,border-color .35s ease}
+  .board-wrap.fx-check-flash{animation:boardCheckFlash 550ms ease-out}
+  .board-wrap.fx-win-glow{border-color:#74c947;box-shadow:0 0 0 2px rgba(129,182,76,.45),0 8px 30px rgba(116,201,71,.38)}
+  .board-wrap.fx-loss-shake{animation:boardLossShake 520ms cubic-bezier(.36,.07,.19,.97);border-color:#c94a4a;box-shadow:0 0 0 2px rgba(239,68,68,.35),0 8px 28px rgba(220,38,38,.32)}
+  .board-wrap.fx-draw-glow{border-color:#d4a748;box-shadow:0 0 0 2px rgba(245,194,76,.35),0 8px 28px rgba(245,194,76,.24)}
+  @keyframes boardCheckFlash{
+    0%{box-shadow:0 0 0 0 rgba(239,68,68,.8),0 8px 24px rgba(0,0,0,.45)}
+    35%{box-shadow:0 0 0 5px rgba(239,68,68,.55),0 0 26px rgba(239,68,68,.5)}
+    100%{box-shadow:0 8px 24px rgba(0,0,0,.45)}
+  }
+  @keyframes boardLossShake{
+    0%,100%{transform:translate3d(0,0,0)}
+    15%{transform:translate3d(-5px,1px,0)}
+    30%{transform:translate3d(5px,-1px,0)}
+    45%{transform:translate3d(-4px,1px,0)}
+    60%{transform:translate3d(3px,0,0)}
+    75%{transform:translate3d(-2px,0,0)}
+  }
+  .sq.check::after{animation:checkPulse 1.35s ease-in-out infinite}
+  @keyframes checkPulse{
+    0%,100%{opacity:.78;transform:scale(.96)}
+    50%{opacity:1;transform:scale(1.03)}
+  }
+  .player-row{border-radius:8px;transition:background .25s ease,box-shadow .25s ease}
+  .player-row.winner-row{background:rgba(129,182,76,.14);box-shadow:inset 0 0 0 1px rgba(129,182,76,.4);padding:4px 6px}
+  .player-row.loser-row{opacity:.82}
+  .clock.low{background:#472222;border-color:#9e3838;color:#fecaca}
+  .clock.critical{background:#6b1d1d;border-color:#ef4444;color:#fff;animation:clockPulse .85s ease-in-out infinite}
+  @keyframes clockPulse{
+    0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}
+    50%{box-shadow:0 0 0 4px rgba(239,68,68,.22)}
+  }
+  .piece-slot.king-defeated .piece-svg{transform:rotate(64deg) translate(8%,12%);opacity:.85;transition:transform 480ms cubic-bezier(.34,1.3,.64,1),opacity 480ms ease}
+  .piece-slot.king-victor .piece-svg{filter:drop-shadow(0 0 6px rgba(250,204,21,.75))}
+  .king-badge{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;line-height:1;z-index:16;box-shadow:0 2px 6px rgba(0,0,0,.55);border:1.5px solid rgba(255,255,255,.85);animation:badgePop 360ms cubic-bezier(.22,1.5,.36,1) forwards}
+  .king-badge.win{background:linear-gradient(135deg,#84cc16,#4d7c0f);color:#fff}
+  .king-badge.loss{background:linear-gradient(135deg,#ef4444,#991b1b);color:#fff}
+  .king-badge.draw{background:linear-gradient(135deg,#d4a748,#926c1d);color:#fff}
+  @keyframes badgePop{0%{transform:scale(0) rotate(-25deg);opacity:0}100%{transform:scale(1) rotate(0deg);opacity:1}}
+
+  /* Kıvılcım parçacıkları (taş yeme) */
+  .fx-spark{position:absolute;width:6px;height:6px;border-radius:50%;pointer-events:none;z-index:10;background:radial-gradient(circle,#fff 0%,#fbbf24 55%,#f97316 100%);box-shadow:0 0 6px rgba(251,191,36,.85);animation:sparkFly 460ms cubic-bezier(.16,.84,.44,1) 65ms forwards;opacity:0}
+  @keyframes sparkFly{
+    0%{transform:translate3d(0,0,0) scale(1);opacity:1}
+    100%{transform:translate3d(var(--sx,18px),var(--sy,-18px),0) scale(.15);opacity:0}
+  }
+
+  /* Şah çekme kısa bildirimi */
+  .check-toast{position:absolute;top:12px;left:50%;transform:translateX(-50%) scale(.8);padding:5px 14px;border-radius:999px;background:rgba(185,28,28,.92);border:1px solid rgba(252,165,165,.65);color:#fff;font-size:12px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;box-shadow:0 4px 16px rgba(185,28,28,.55);pointer-events:none;z-index:18;animation:toastPop 1150ms cubic-bezier(.22,1,.36,1) forwards}
+  @keyframes toastPop{
+    0%{opacity:0;transform:translateX(-50%) translateY(-8px) scale(.8)}
+    16%{opacity:1;transform:translateX(-50%) translateY(0) scale(1.06)}
+    30%{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
+    80%{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
+    100%{opacity:0;transform:translateX(-50%) translateY(-10px) scale(.94)}
+  }
+
+  /* Konfeti & Denge Dalgası */
+  .fx-confetti{position:absolute;top:-12px;width:9px;height:5px;border-radius:2px;pointer-events:none;z-index:19;opacity:0;animation:confettiDrop var(--dur,2.4s) cubic-bezier(.2,.5,.4,1) var(--delay,0s) forwards;will-change:transform,opacity}
+  @keyframes confettiDrop{
+    0%{transform:translate3d(0,0,0) rotate(0deg);opacity:1}
+    15%{opacity:1}
+    85%{opacity:.95}
+    100%{transform:translate3d(var(--drift,24px),540px,0) rotate(var(--spin,520deg));opacity:0}
+  }
+  .fx-shockwave{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;pointer-events:none;z-index:18;border:3px solid var(--sw-color,rgba(250,204,21,.8));animation:shockwaveExpand 950ms cubic-bezier(.16,.84,.44,1) var(--delay,0s) forwards;opacity:0}
+  @keyframes shockwaveExpand{
+    0%{transform:scale(.4);opacity:.9}
+    100%{transform:scale(11);opacity:0}
+  }
+  .fx-loss-vignette{position:absolute;inset:0;pointer-events:none;z-index:17;background:radial-gradient(circle,transparent 35%,rgba(185,28,28,.55) 100%);animation:vignetteFade 1400ms ease-out forwards}
+  @keyframes vignetteFade{0%{opacity:0}20%{opacity:1}100%{opacity:0}}
+
+  /* Maç Sonu Sinematik Overlay */
+  .result-overlay{position:absolute;inset:0;z-index:22;display:none;align-items:center;justify-content:center;padding:18px;background:rgba(15,14,12,.58);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);opacity:0;transition:opacity 240ms ease}
+  .result-overlay.show{display:flex;opacity:1}
+  .result-card{position:relative;width:min(88%,310px);border-radius:16px;padding:18px 16px 15px;text-align:center;background:linear-gradient(180deg,rgba(36,34,30,.96) 0%,rgba(24,23,20,.98) 100%);border:1.5px solid #45423a;box-shadow:0 18px 42px rgba(0,0,0,.65);display:flex;flex-direction:column;align-items:center;gap:8px;animation:cardPopIn 380ms cubic-bezier(.22,1.35,.36,1) forwards}
+  .result-card.win{border-color:rgba(132,204,22,.78);box-shadow:0 0 32px rgba(132,204,22,.28),0 18px 42px rgba(0,0,0,.65)}
+  .result-card.loss{border-color:rgba(239,68,68,.72);box-shadow:0 0 32px rgba(239,68,68,.24),0 18px 42px rgba(0,0,0,.65)}
+  .result-card.draw{border-color:rgba(245,194,76,.72);box-shadow:0 0 28px rgba(245,194,76,.22),0 18px 42px rgba(0,0,0,.65)}
+  .result-card.abort{border-color:rgba(156,163,175,.6)}
+  @keyframes cardPopIn{0%{transform:scale(.76) translateY(14px);opacity:0}100%{transform:scale(1) translateY(0);opacity:1}}
+  .result-close{position:absolute;top:8px;right:8px;width:26px;height:26px;border-radius:50%;border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--muted);font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .result-close:hover{background:rgba(255,255,255,.14);color:#fff}
+  .result-icon-wrap{width:64px;height:64px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin-bottom:2px;position:relative}
+  .result-card.win .result-icon-wrap{background:radial-gradient(circle,rgba(132,204,22,.28) 0%,rgba(132,204,22,.06) 70%);border:1px solid rgba(132,204,22,.5)}
+  .result-card.loss .result-icon-wrap{background:radial-gradient(circle,rgba(239,68,68,.26) 0%,rgba(239,68,68,.06) 70%);border:1px solid rgba(239,68,68,.45)}
+  .result-card.draw .result-icon-wrap{background:radial-gradient(circle,rgba(245,194,76,.26) 0%,rgba(245,194,76,.06) 70%);border:1px solid rgba(245,194,76,.45)}
+  .result-card.abort .result-icon-wrap{background:rgba(156,163,175,.14);border:1px solid rgba(156,163,175,.4)}
+  .result-icon-svg{width:40px;height:40px}
+  .anim-trophy{animation:trophyBounce 900ms cubic-bezier(.22,1.4,.36,1)}
+  .anim-flag{transform-origin:12px 36px;animation:flagWave 1.4s ease-in-out infinite}
+  .anim-clock{animation:clockRing 550ms ease-in-out 2}
+  .anim-fall{transform-origin:24px 34px;animation:kingTip 650ms cubic-bezier(.34,1.3,.64,1) forwards}
+  .anim-scale{animation:scaleSway 1.8s ease-in-out infinite}
+  .anim-disconnect{animation:wifiBlink 1.1s ease-in-out infinite}
+  @keyframes trophyBounce{0%{transform:scale(.4) translateY(10px)}55%{transform:scale(1.16) translateY(-4px)}100%{transform:scale(1) translateY(0)}}
+  @keyframes flagWave{0%,100%{transform:rotate(-5deg)}50%{transform:rotate(8deg)}}
+  @keyframes clockRing{0%,100%{transform:rotate(0deg)}20%{transform:rotate(-16deg)}40%{transform:rotate(16deg)}60%{transform:rotate(-12deg)}80%{transform:rotate(10deg)}}
+  @keyframes kingTip{0%{transform:rotate(0deg)}100%{transform:rotate(58deg) translate(3px,4px)}}
+  @keyframes scaleSway{0%,100%{transform:rotate(-6deg)}50%{transform:rotate(6deg)}}
+  @keyframes wifiBlink{0%,100%{opacity:1}50%{opacity:.38}}
+  .result-title{font-size:21px;font-weight:800;letter-spacing:.2px;line-height:1.15}
+  .result-card.win .result-title{color:#a3e635}
+  .result-card.loss .result-title{color:#f87171}
+  .result-card.draw .result-title{color:#fcd34d}
+  .result-card.abort .result-title{color:#d1d5db}
+  .result-reason{font-size:13px;font-weight:600;color:#e5e2da;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1)}
+  .result-score-pill{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;font-weight:800;letter-spacing:1.5px;color:#fff;padding:3px 12px;border-radius:7px;background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.12)}
+  .result-btn{margin-top:4px;padding:7px 16px;border-radius:8px;border:1px solid var(--border);background:#2e2c27;color:#eae7df;font-size:12px;font-weight:700;cursor:pointer;transition:background .15s,transform .1s}
+  .result-btn:hover{background:#3c3932}
+  .result-btn:active{transform:scale(0.96)}
+  .result-reopen-btn{display:none;font-size:11px;font-weight:700;padding:3px 8px;border-radius:6px;border:1px solid #4d6b2b;background:#273619;color:#b7ec7e;cursor:pointer}
+  .result-reopen-btn.show{display:inline-flex;align-items:center;gap:4px}
+  .result-reopen-btn.loss{border-color:#7f2b2b;background:#3b1b1b;color:#fca5a5}
+  .result-reopen-btn.draw{border-color:#785c22;background:#3a2f15;color:#fcd34d}
 </style>
 </head>
 <body>
@@ -234,6 +352,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <span id="gamePill" class="pill">Maç 0/0</span>
       <span id="accPill" class="pill">%--</span>
       <button id="ctrlToggleBtn" class="icon-btn" type="button" title="Canlı kontrol ayarları">⚙️</button>
+      <button id="wakeBtn" class="icon-btn active" type="button" title="Ekranı açık tut">☀️</button>
       <button id="soundBtn" class="icon-btn active" type="button" title="Sesler">🔊</button>
       <button id="flipBtn" class="icon-btn" type="button" title="Tahtayı çevir">⇅</button>
     </div>
@@ -242,6 +361,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div class="status-bar">
     <span id="statusText" class="status-text">Bağlanıyor...</span>
     <div class="status-actions">
+      <button id="resultReopenBtn" class="result-reopen-btn" type="button" title="Maç sonucunu tekrar göster">🏆 Sonuç</button>
       <span id="moveMeta" class="move-meta">--</span>
     </div>
   </div>
@@ -319,18 +439,28 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div id="evalNum" class="eval-num">0.0</div>
   </div>
 
-  <div class="player-row">
+  <div id="topPlayerRow" class="player-row">
     <div class="player-name"><span id="topDot" class="color-dot b"></span><span id="topName" class="player-label">Rakip</span><span id="topRating" class="rating-pill" style="display:none"></span><span id="topMat" class="mat-diff"></span></div>
     <div id="topClock" class="clock">--:--</div>
   </div>
 
-  <div class="board-wrap">
+  <div id="boardWrap" class="board-wrap">
     <div id="boardSquares" class="board-squares"></div>
     <div id="boardPieces" class="board-pieces"></div>
     <div id="boardFx" class="board-fx"></div>
+    <div id="resultOverlay" class="result-overlay">
+      <div id="resultCard" class="result-card win">
+        <button id="resultCloseBtn" class="result-close" type="button" title="Kapat">✕</button>
+        <div id="resultIconWrap" class="result-icon-wrap"></div>
+        <div id="resultTitle" class="result-title">Kazandın!</div>
+        <div id="resultReason" class="result-reason">Şah mat</div>
+        <div id="resultScorePill" class="result-score-pill">1 - 0</div>
+        <button id="resultInspectBtn" class="result-btn" type="button">Tahtayı İncele</button>
+      </div>
+    </div>
   </div>
 
-  <div class="player-row">
+  <div id="botPlayerRow" class="player-row">
     <div class="player-name"><span id="botDot" class="color-dot w"></span><span id="botName" class="player-label">Bot</span><span id="botRating" class="rating-pill" style="display:none"></span><span id="botMat" class="mat-diff"></span></div>
     <div id="botClock" class="clock">--:--</div>
   </div>
@@ -364,6 +494,79 @@ DASHBOARD_HTML = r"""<!doctype html>
 const FILES = ["a","b","c","d","e","f","g","h"];
 const START_BOARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
 const PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+
+// ===================== EKRANI AÇIK TUTMA (SCREEN WAKE LOCK) =====================
+const WakeLockMgr = (() => {
+  const supported = Boolean(navigator.wakeLock && typeof navigator.wakeLock.request === "function");
+  let enabled = true;
+  try {
+    if (localStorage.getItem("chess_panel_wakelock") === "0") enabled = false;
+  } catch (e) {}
+  let sentinel = null;
+  let requesting = false;
+  let onStateChange = null;
+
+  function notify() {
+    if (typeof onStateChange === "function") onStateChange();
+  }
+
+  async function acquire() {
+    if (!supported || !enabled || sentinel || requesting || document.hidden) return false;
+    requesting = true;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      sentinel = lock;
+      lock.addEventListener("release", () => {
+        if (sentinel === lock) sentinel = null;
+        notify();
+      });
+      notify();
+      return true;
+    } catch (e) {
+      return false;
+    } finally {
+      requesting = false;
+    }
+  }
+
+  async function release() {
+    if (!sentinel) return;
+    const prev = sentinel;
+    sentinel = null;
+    try { await prev.release(); } catch (e) {}
+    notify();
+  }
+
+  function isSupported() { return supported; }
+  function isEnabled() { return supported && enabled; }
+  function isActive() { return Boolean(sentinel); }
+
+  async function toggle() {
+    if (!supported) return false;
+    enabled = !enabled;
+    try { localStorage.setItem("chess_panel_wakelock", enabled ? "1" : "0"); } catch (e) {}
+    if (enabled) await acquire();
+    else await release();
+    notify();
+    return enabled;
+  }
+
+  function setListener(fn) { onStateChange = fn; }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && enabled) acquire();
+  });
+
+  const gestureAcquire = () => {
+    if (enabled && !sentinel && !document.hidden) acquire();
+  };
+  window.addEventListener("pointerdown", gestureAcquire, { passive: true });
+  window.addEventListener("touchstart", gestureAcquire, { passive: true });
+  window.addEventListener("keydown", gestureAcquire, { passive: true });
+
+  return { acquire, release, toggle, isSupported, isEnabled, isActive, setListener };
+})();
 
 // ===================== SES MOTORU (WEB AUDIO API) =====================
 const SoundFX = (() => {
@@ -474,21 +677,35 @@ const SoundFX = (() => {
     tone(c, t + 0.075, 0.16, 880, 880, 0.14 * vol, "sine");
   }
 
-  function playGameOver(toneName) {
+  function playGameOver(toneName, reasonCode = "") {
     if (!enabled) return;
     const c = ensureCtx();
     if (!c || c.state !== "running") return;
-    const t = c.currentTime;
+    let t = c.currentTime;
+    if (reasonCode === "timeout") {
+      // Dijital süre doldu alarm bip'leri
+      tone(c, t, 0.08, 1046.5, 1046.5, 0.12, "square");
+      tone(c, t + 0.11, 0.08, 1046.5, 1046.5, 0.12, "square");
+      t += 0.22;
+    } else if (reasonCode === "abandon") {
+      tone(c, t, 0.10, 620, 410, 0.10, "sine");
+      t += 0.13;
+    }
+
     if (toneName === "win") {
-      tone(c, t, 0.16, 523.25, 523.25, 0.12, "sine");
-      tone(c, t + 0.11, 0.26, 659.25, 659.25, 0.13, "sine");
-      tone(c, t + 0.22, 0.35, 783.99, 783.99, 0.14, "sine");
+      tone(c, t, 0.15, 523.25, 523.25, 0.13, "sine");
+      tone(c, t + 0.10, 0.20, 659.25, 659.25, 0.13, "sine");
+      tone(c, t + 0.20, 0.28, 783.99, 783.99, 0.14, "sine");
+      if (reasonCode === "checkmate" || reasonCode === "resign") {
+        tone(c, t + 0.30, 0.42, 1046.5, 1046.5, 0.15, "sine");
+      }
     } else if (toneName === "loss") {
-      tone(c, t, 0.18, 392.0, 385.0, 0.12, "triangle");
-      tone(c, t + 0.14, 0.32, 311.13, 293.66, 0.13, "triangle");
+      tone(c, t, 0.18, 392.0, 370.0, 0.13, "triangle");
+      tone(c, t + 0.15, 0.22, 329.63, 311.13, 0.13, "triangle");
+      tone(c, t + 0.31, 0.40, 261.63, 240.0, 0.14, "triangle");
     } else {
       tone(c, t, 0.16, 440, 440, 0.10, "sine");
-      tone(c, t + 0.13, 0.24, 440, 440, 0.10, "sine");
+      tone(c, t + 0.14, 0.28, 523.25, 523.25, 0.10, "sine");
     }
   }
 
@@ -675,6 +892,7 @@ function updateSquareHighlights(lastMoveUci, checkSq) {
 
 function spawnCaptureFallFx(pieceSym, capSq, isBlack) {
   if (!pieceSym || !capSq) return;
+  if (typeof spawnCaptureSparks === "function") spawnCaptureSparks(capSq, isBlack);
   const fxLayer = document.getElementById("boardFx");
   const { col, row } = sqToColRow(capSq, isBlack);
 
@@ -776,6 +994,7 @@ function renderBoardPosition(entry, isBlack, animSpec) {
       slot.style.transform = `translate3d(${targetPos.col * 100}%, ${targetPos.row * 100}%, 0)`;
     }
 
+    slot.dataset.piece = sym;
     slot.innerHTML = pieceSvg(sym);
     piecesLayer.appendChild(slot);
   }
@@ -800,6 +1019,12 @@ function renderBoardPosition(entry, isBlack, animSpec) {
   const botMatEl = document.getElementById("botMat");
   if (topMatEl) topMatEl.textContent = topAdv > 0 ? `+${topAdv}` : "";
   if (botMatEl) botMatEl.textContent = botAdv > 0 ? `+${botAdv}` : "";
+
+  const maxPlyNow = Math.max(0, liveHistory.length - 1);
+  const showingFinal = (viewPly === null) || (viewPly >= maxPlyNow);
+  if (typeof applyKingOutcomeDecorations === "function") {
+    applyKingOutcomeDecorations(piecesLayer, pieces, showingFinal, latestState);
+  }
 }
 
 function getEffectiveHistory(s) {
@@ -926,9 +1151,30 @@ function updatePlayerRows(s, effectiveBlack) {
   const botClockEl = document.getElementById("botClock");
   topClockEl.textContent = topInfo.clock;
   botClockEl.textContent = botInfo.clock;
-  topClockEl.classList.toggle("active", topInfo.active);
-  botClockEl.classList.toggle("active", botInfo.active);
-  document.getElementById("turnInfo").textContent = myTurn ? "Sıra: Bot" : "Sıra: Rakip";
+  const isOverNow = Boolean(s && s.game_over);
+  topClockEl.classList.toggle("active", !isOverNow && topInfo.active);
+  botClockEl.classList.toggle("active", !isOverNow && botInfo.active);
+
+  const topSec = parseClockSeconds(topInfo.clock);
+  const botSec = parseClockSeconds(botInfo.clock);
+  topClockEl.classList.toggle("low", !isOverNow && topSec !== null && topSec < 30 && topSec >= 15);
+  topClockEl.classList.toggle("critical", !isOverNow && topSec !== null && topSec < 15 && topInfo.active);
+  botClockEl.classList.toggle("low", !isOverNow && botSec !== null && botSec < 30 && botSec >= 15);
+  botClockEl.classList.toggle("critical", !isOverNow && botSec !== null && botSec < 15 && botInfo.active);
+
+  const topRow = document.getElementById("topPlayerRow");
+  const botRow = document.getElementById("botPlayerRow");
+  if (topRow && botRow) {
+    const winTone = (isOverNow && currentGameOverMeta) ? currentGameOverMeta.tone : "";
+    const botIsMe = !swapped;
+    const botWon = (winTone === "win" && botIsMe) || (winTone === "loss" && !botIsMe);
+    const topWon = (winTone === "win" && !botIsMe) || (winTone === "loss" && botIsMe);
+    topRow.classList.toggle("winner-row", topWon);
+    topRow.classList.toggle("loser-row", botWon);
+    botRow.classList.toggle("winner-row", botWon);
+    botRow.classList.toggle("loser-row", topWon);
+  }
+  document.getElementById("turnInfo").textContent = isOverNow ? "Maç Bitti" : (myTurn ? "Sıra: Bot" : "Sıra: Rakip");
 }
 
 function redrawCurrentView(animSpec = null) {
@@ -947,7 +1193,8 @@ function redrawCurrentView(animSpec = null) {
   updateReviewControls(displayPly, maxPly);
   renderMoveList(s, displayPly, maxPly);
 
-  const renderKey = `${displayPly}|${entry.fen}|${orientStr}|${entry.uci}|${entry.check}`;
+  const goKey = (s.game_over && currentGameOverMeta) ? `${currentGameOverMeta.tone}:${currentGameOverMeta.code}:${currentGameOverMeta.id}` : "0";
+  const renderKey = `${displayPly}|${entry.fen}|${orientStr}|${entry.uci}|${entry.check}|${goKey}`;
   if (renderKey !== lastDisplayedKey) {
     const orientChanged = (lastDisplayedOrientation !== null && lastDisplayedOrientation !== orientStr);
     renderBoardPosition(entry, effectiveBlack, orientChanged ? null : animSpec);
@@ -1022,33 +1269,67 @@ function render(s) {
     lastDisplayedKey = "";
     lastLivePlySeen = 0;
     lastGameOverPlayed = false;
+    lastCheckToastKey = "";
+    clearGameOverVisuals();
   }
   lastGameSig = gameSig;
   liveHistory = nextHist;
 
   let animSpec = null;
+  let shouldTriggerCheckToast = false;
+  let shouldTriggerGameOverFx = false;
+
+  if (s.game_over) {
+    currentGameOverMeta = getGameOverMeta(s);
+  } else if (currentGameOverMeta) {
+    clearGameOverVisuals();
+  }
+
   if (!hasInitialized) {
     hasInitialized = true;
     lastLivePlySeen = newMaxPly;
-    lastGameOverPlayed = Boolean(s.game_over);
+    if (s.game_over && currentGameOverMeta) {
+      lastGameOverPlayed = true;
+      lastGameOverFxKey = `${gameSig}|${currentGameOverMeta.id}|${currentGameOverMeta.outcome}|${currentGameOverMeta.code}`;
+      showResultOverlay(currentGameOverMeta);
+    }
   } else {
     if (newMaxPly > lastLivePlySeen) {
       const latestEntry = liveHistory[newMaxPly];
       if (viewPly === null) {
         animSpec = { dir: 1, move: latestEntry };
         SoundFX.playForMove(latestEntry, false);
+        if (latestEntry && latestEntry.check && !s.game_over) {
+          const chkKey = `${gameSig}|${newMaxPly}|${latestEntry.check}`;
+          if (chkKey !== lastCheckToastKey) {
+            lastCheckToastKey = chkKey;
+            shouldTriggerCheckToast = true;
+          }
+        }
       }
       lastLivePlySeen = newMaxPly;
     }
-    if (s.game_over && !lastGameOverPlayed) {
-      lastGameOverPlayed = true;
-      SoundFX.playGameOver(s.status_tone || "draw");
+    if (s.game_over && currentGameOverMeta) {
+      const fxKey = `${gameSig}|${currentGameOverMeta.id}|${currentGameOverMeta.outcome}|${currentGameOverMeta.code}`;
+      if (!lastGameOverPlayed || fxKey !== lastGameOverFxKey) {
+        lastGameOverPlayed = true;
+        lastGameOverFxKey = fxKey;
+        shouldTriggerGameOverFx = true;
+        SoundFX.playGameOver(currentGameOverMeta.tone, currentGameOverMeta.code);
+      }
     } else if (!s.game_over) {
       lastGameOverPlayed = false;
     }
   }
 
   redrawCurrentView(animSpec);
+  if (shouldTriggerCheckToast) {
+    spawnCheckToast();
+  }
+  if (shouldTriggerGameOverFx && currentGameOverMeta) {
+    spawnGameOverParticles(currentGameOverMeta.tone, currentGameOverMeta.code);
+    showResultOverlay(currentGameOverMeta);
+  }
   if (typeof syncControlPanelFromState === "function") {
     syncControlPanelFromState(s);
   }
@@ -1066,6 +1347,33 @@ function render(s) {
 }
 
 function initControls() {
+  const wakeBtn = document.getElementById("wakeBtn");
+  const syncWakeBtn = () => {
+    if (!wakeBtn) return;
+    if (!WakeLockMgr.isSupported()) {
+      wakeBtn.classList.remove("active");
+      wakeBtn.classList.add("muted");
+      wakeBtn.title = "Bu tarayıcı ekranı açık tutmayı (Wake Lock) desteklemiyor";
+      return;
+    }
+    const on = WakeLockMgr.isEnabled();
+    const active = WakeLockMgr.isActive();
+    wakeBtn.classList.toggle("active", on);
+    wakeBtn.classList.toggle("muted", !on);
+    wakeBtn.title = on
+      ? (active ? "Ekran açık tutuluyor (kapatmak için dokun)" : "Ekranı açık tutma açık — aktifleşmek için ekrana dokunun")
+      : "Ekranı açık tutma kapalı (açmak için dokun)";
+  };
+  WakeLockMgr.setListener(syncWakeBtn);
+  syncWakeBtn();
+  if (wakeBtn) {
+    wakeBtn.addEventListener("click", async () => {
+      await WakeLockMgr.toggle();
+      syncWakeBtn();
+    });
+  }
+  WakeLockMgr.acquire();
+
   const soundBtn = document.getElementById("soundBtn");
   const syncSoundBtn = () => {
     const on = SoundFX.isEnabled();
@@ -1129,9 +1437,342 @@ function initControls() {
     }
   });
 
+  const resClose = document.getElementById("resultCloseBtn");
+  const resInspect = document.getElementById("resultInspectBtn");
+  const resOverlay = document.getElementById("resultOverlay");
+  const resReopen = document.getElementById("resultReopenBtn");
+  if (resClose) resClose.addEventListener("click", () => hideResultOverlay(true));
+  if (resInspect) resInspect.addEventListener("click", () => hideResultOverlay(true));
+  if (resOverlay) {
+    resOverlay.addEventListener("click", (ev) => {
+      if (ev.target === resOverlay) hideResultOverlay(true);
+    });
+  }
+  if (resReopen) {
+    resReopen.addEventListener("click", () => {
+      if (currentGameOverMeta) {
+        showResultOverlay(currentGameOverMeta);
+        spawnGameOverParticles(currentGameOverMeta.tone, currentGameOverMeta.code);
+      }
+    });
+  }
+
   ensureBoardSquares(false);
   renderBoardPosition(liveHistory[0], false, null);
   updateReviewControls(0, 0);
+}
+
+
+
+// ===================== ESTETİK & MAÇ SONU ANİMASYON MOTORU =====================
+
+let lastCheckToastKey = "";
+let lastGameOverFxKey = "";
+let currentGameOverMeta = null;
+let resultOverlayDismissed = false;
+
+function parseClockSeconds(txt) {
+  if (!txt || txt.includes("--")) return null;
+  const m = String(txt).match(/(\d+):(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  return parseInt(m[1], 10) * 60 + parseFloat(m[2]);
+}
+
+function inferReasonCode(reasonText, outcomeText) {
+  const s = ((reasonText || "") + " " + (outcomeText || "")).toLowerCase()
+    .replace(/ı/g, "i").replace(/ş/g, "s").replace(/ğ/g, "g").replace(/ü/g, "u").replace(/ö/g, "o").replace(/ç/g, "c");
+  if (s.includes("iptal") || s.includes("abort")) return "abort";
+  if (s.includes("baglanti") || s.includes("birakti") || s.includes("abandon") || s.includes("ayrildi")) return "abandon";
+  if (s.includes("terk") || s.includes("cekil") || s.includes("resign")) return "resign";
+  if (s.includes("sure") || s.includes("zaman") || s.includes("time")) return "timeout";
+  if (s.includes("mat") || s.includes("checkmate")) return "checkmate";
+  if (s.includes("pat") || s.includes("stalemate")) return "stalemate";
+  if (s.includes("tekrar") || s.includes("repetition")) return "repetition";
+  if (s.includes("yetersiz") || s.includes("insufficient")) return "insufficient";
+  if (s.includes("anlasma") || s.includes("agreement")) return "agreement";
+  if (s.includes("beraber") || s.includes("draw")) return "draw";
+  return "other";
+}
+
+function getGameOverMeta(s) {
+  if (!s || !s.game_over) return null;
+  let outcome = s.game_over_outcome || "";
+  let reason = s.game_over_reason || "";
+  if (!outcome && s.status) {
+    const parts = String(s.status).split("•");
+    outcome = (parts[0] || "").trim();
+    reason = (parts[1] || "").trim();
+  }
+  let tone = s.status_tone || "draw";
+  let code = s.game_over_reason_code || inferReasonCode(reason || s.status, outcome);
+  if (code === "abort") tone = "abort";
+  const serverBlack = s.orientation === "black";
+  let scoreStr = "½ - ½";
+  if (tone === "win") scoreStr = serverBlack ? "0 - 1" : "1 - 0";
+  else if (tone === "loss") scoreStr = serverBlack ? "1 - 0" : "0 - 1";
+  else if (code === "abort") scoreStr = "× - ×";
+  return {
+    outcome: outcome || (tone === "win" ? "Kazandın" : (tone === "loss" ? "Kaybettin" : "Berabere")),
+    reason: reason || "Maç tamamlandı",
+    tone,
+    code,
+    scoreStr,
+    id: s.game_over_id || 0
+  };
+}
+
+function resultIconSvg(tone, code) {
+  if (code === "resign") {
+    const col = tone === "win" ? "#a3e635" : "#f87171";
+    return `<svg class="result-icon-svg anim-flag" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <line x1="12" y1="8" x2="12" y2="41" stroke="#e5e7eb" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M14 10 C22 7 28 14 38 11 L38 27 C28 30 22 23 14 26 Z" fill="${col}" stroke="#111" stroke-width="1.6" stroke-linejoin="round"/>
+      <circle cx="12" cy="8" r="2.6" fill="#fbbf24"/>
+    </svg>`;
+  }
+  if (code === "timeout") {
+    const col = tone === "win" ? "#a3e635" : "#ef4444";
+    return `<svg class="result-icon-svg anim-clock" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="24" cy="26" r="15" stroke="${col}" stroke-width="3.4" fill="rgba(0,0,0,0.28)"/>
+      <line x1="20" y1="7" x2="28" y2="7" stroke="${col}" stroke-width="3.4" stroke-linecap="round"/>
+      <line x1="24" y1="7" x2="24" y2="11" stroke="${col}" stroke-width="3"/>
+      <line x1="24" y1="26" x2="24" y2="17" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+      <line x1="24" y1="26" x2="32" y2="26" stroke="#fbbf24" stroke-width="2.8" stroke-linecap="round"/>
+      <circle cx="24" cy="26" r="2.2" fill="#fff"/>
+    </svg>`;
+  }
+  if (code === "abandon") {
+    const col = tone === "win" ? "#a3e635" : "#f87171";
+    return `<svg class="result-icon-svg anim-disconnect" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M8 19 C17 11 31 11 40 19" stroke="${col}" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M14 26 C20 21 28 21 34 26" stroke="${col}" stroke-width="3.2" stroke-linecap="round"/>
+      <circle cx="24" cy="34" r="3.2" fill="${col}"/>
+      <line x1="10" y1="38" x2="38" y2="10" stroke="#ef4444" stroke-width="3.4" stroke-linecap="round"/>
+    </svg>`;
+  }
+  if (tone === "win") {
+    return `<svg class="result-icon-svg anim-trophy" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M14 10 H34 V20 C34 26.5 29.8 31 24 31 C18.2 31 14 26.5 14 20 Z" fill="#facc15" stroke="#854d0e" stroke-width="2"/>
+      <path d="M14 14 H8 C8 21 11 24 15 24" stroke="#facc15" stroke-width="3" stroke-linecap="round"/>
+      <path d="M34 14 H40 C40 21 37 24 33 24" stroke="#facc15" stroke-width="3" stroke-linecap="round"/>
+      <rect x="21" y="31" width="6" height="6" fill="#eab308"/>
+      <rect x="15" y="37" width="18" height="4" rx="2" fill="#facc15" stroke="#854d0e" stroke-width="1.5"/>
+      <path d="M24 15 L25.6 18.6 L29.5 19 L26.5 21.5 L27.4 25.3 L24 23.3 L20.6 25.3 L21.5 21.5 L18.5 19 L22.4 18.6 Z" fill="#fff7cc"/>
+    </svg>`;
+  }
+  if (tone === "loss") {
+    return `<svg class="result-icon-svg anim-fall" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <line x1="24" y1="7" x2="24" y2="15" stroke="#fca5a5" stroke-width="3" stroke-linecap="round"/>
+      <line x1="19.5" y1="11" x2="28.5" y2="11" stroke="#fca5a5" stroke-width="3" stroke-linecap="round"/>
+      <path d="M14 35 C10.5 26 12 17 18.5 17 C21.2 17 23 18.8 24 20.5 C25 18.8 26.8 17 29.5 17 C36 17 37.5 26 34 35 Z" fill="#ef4444" stroke="#7f1d1d" stroke-width="2" stroke-linejoin="round"/>
+      <rect x="13" y="35" width="22" height="5" rx="2.5" fill="#f87171" stroke="#7f1d1d" stroke-width="1.8"/>
+    </svg>`;
+  }
+  if (code === "abort") {
+    return `<svg class="result-icon-svg" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="24" cy="24" r="16" stroke="#9ca3af" stroke-width="3.2"/>
+      <line x1="16" y1="16" x2="32" y2="32" stroke="#d1d5db" stroke-width="3.2" stroke-linecap="round"/>
+      <line x1="32" y1="16" x2="16" y2="32" stroke="#d1d5db" stroke-width="3.2" stroke-linecap="round"/>
+    </svg>`;
+  }
+  // Beraberlik / Pat
+  return `<svg class="result-icon-svg anim-scale" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <circle cx="24" cy="24" r="17" stroke="#fcd34d" stroke-width="3" fill="rgba(245,194,76,0.12)"/>
+    <text x="24" y="31" text-anchor="middle" fill="#fde68a" font-size="22" font-weight="900" font-family="sans-serif">½</text>
+  </svg>`;
+}
+
+function spawnCaptureSparks(capSq, isBlack) {
+  const fxLayer = document.getElementById("boardFx");
+  if (!fxLayer || !capSq) return;
+  const { col, row } = sqToColRow(capSq, isBlack);
+  const cx = (col + 0.5) * 12.5;
+  const cy = (row + 0.5) * 12.5;
+  for (let i = 0; i < 8; i++) {
+    const sp = document.createElement("div");
+    sp.className = "fx-spark";
+    sp.style.left = `calc(${cx}% - 3px)`;
+    sp.style.top = `calc(${cy}% - 3px)`;
+    const angle = (Math.PI * 2 * i) / 8 + (Math.random() * 0.45 - 0.22);
+    const dist = 20 + Math.random() * 24;
+    sp.style.setProperty("--sx", `${Math.round(Math.cos(angle) * dist)}px`);
+    sp.style.setProperty("--sy", `${Math.round(Math.sin(angle) * dist)}px`);
+    fxLayer.appendChild(sp);
+    setTimeout(() => sp.remove(), 580);
+  }
+}
+
+function spawnCheckToast() {
+  const wrap = document.getElementById("boardWrap");
+  const fxLayer = document.getElementById("boardFx");
+  if (!wrap || !fxLayer) return;
+  wrap.classList.remove("fx-check-flash");
+  void wrap.offsetWidth;
+  wrap.classList.add("fx-check-flash");
+  setTimeout(() => wrap.classList.remove("fx-check-flash"), 600);
+
+  const toast = document.createElement("div");
+  toast.className = "check-toast";
+  toast.textContent = "ŞAH!";
+  fxLayer.appendChild(toast);
+  setTimeout(() => toast.remove(), 1200);
+}
+
+function spawnGameOverParticles(tone, code) {
+  const fxLayer = document.getElementById("boardFx");
+  const wrap = document.getElementById("boardWrap");
+  if (!fxLayer || !wrap) return;
+
+  wrap.classList.remove("fx-win-glow", "fx-loss-shake", "fx-draw-glow");
+  void wrap.offsetWidth;
+
+  if (tone === "win") {
+    wrap.classList.add("fx-win-glow");
+    const colors = ["#a3e635", "#facc15", "#34d399", "#fef08a", "#ffffff", "#60a5fa"];
+    for (let i = 0; i < 34; i++) {
+      const cf = document.createElement("div");
+      cf.className = "fx-confetti";
+      cf.style.left = `${4 + Math.random() * 92}%`;
+      cf.style.background = colors[i % colors.length];
+      cf.style.width = `${6 + Math.round(Math.random() * 6)}px`;
+      cf.style.height = `${4 + Math.round(Math.random() * 5)}px`;
+      cf.style.setProperty("--dur", `${(1.8 + Math.random() * 1.4).toFixed(2)}s`);
+      cf.style.setProperty("--delay", `${(Math.random() * 0.45).toFixed(2)}s`);
+      cf.style.setProperty("--drift", `${Math.round((Math.random() - 0.5) * 90)}px`);
+      cf.style.setProperty("--spin", `${Math.round((Math.random() < 0.5 ? -1 : 1) * (340 + Math.random() * 380))}deg`);
+      fxLayer.appendChild(cf);
+      setTimeout(() => cf.remove(), 3800);
+    }
+    // Zafer dalgası
+    const sw = document.createElement("div");
+    sw.className = "fx-shockwave";
+    sw.style.setProperty("--sw-color", "rgba(163,230,53,.75)");
+    fxLayer.appendChild(sw);
+    setTimeout(() => sw.remove(), 1050);
+  } else if (tone === "loss") {
+    wrap.classList.add("fx-loss-shake");
+    const vig = document.createElement("div");
+    vig.className = "fx-loss-vignette";
+    fxLayer.appendChild(vig);
+    setTimeout(() => vig.remove(), 1500);
+  } else {
+    wrap.classList.add("fx-draw-glow");
+    const swColor = code === "abort" ? "rgba(156,163,175,.65)" : "rgba(252,211,77,.75)";
+    for (let i = 0; i < 2; i++) {
+      const sw = document.createElement("div");
+      sw.className = "fx-shockwave";
+      sw.style.setProperty("--sw-color", swColor);
+      sw.style.setProperty("--delay", `${i * 0.22}s`);
+      fxLayer.appendChild(sw);
+      setTimeout(() => sw.remove(), 1300);
+    }
+  }
+}
+
+function showResultOverlay(meta) {
+  const overlay = document.getElementById("resultOverlay");
+  const card = document.getElementById("resultCard");
+  if (!overlay || !card || !meta) return;
+
+  const cardTone = meta.code === "abort" ? "abort" : meta.tone;
+  card.className = "result-card " + cardTone;
+  document.getElementById("resultIconWrap").innerHTML = resultIconSvg(meta.tone, meta.code);
+  document.getElementById("resultTitle").textContent =
+    meta.tone === "win" ? "Kazandın!" :
+    meta.tone === "loss" ? "Kaybettin" :
+    meta.code === "abort" ? "Oyun İptal" : meta.outcome;
+  document.getElementById("resultReason").textContent = meta.reason;
+  document.getElementById("resultScorePill").textContent = meta.scoreStr;
+
+  overlay.classList.add("show");
+  resultOverlayDismissed = false;
+  updateResultReopenButton();
+}
+
+function hideResultOverlay(markDismissed = true) {
+  const overlay = document.getElementById("resultOverlay");
+  if (overlay) overlay.classList.remove("show");
+  if (markDismissed) resultOverlayDismissed = true;
+  updateResultReopenButton();
+}
+
+function clearGameOverVisuals() {
+  currentGameOverMeta = null;
+  resultOverlayDismissed = false;
+  lastGameOverFxKey = "";
+  hideResultOverlay(false);
+  const wrap = document.getElementById("boardWrap");
+  if (wrap) wrap.classList.remove("fx-win-glow", "fx-loss-shake", "fx-draw-glow");
+  const topRow = document.getElementById("topPlayerRow");
+  const botRow = document.getElementById("botPlayerRow");
+  if (topRow) topRow.classList.remove("winner-row", "loser-row");
+  if (botRow) botRow.classList.remove("winner-row", "loser-row");
+  updateResultReopenButton();
+}
+
+function updateResultReopenButton() {
+  const btn = document.getElementById("resultReopenBtn");
+  if (!btn) return;
+  if (currentGameOverMeta && resultOverlayDismissed) {
+    btn.className = "result-reopen-btn show " + (currentGameOverMeta.tone || "draw");
+    btn.textContent = currentGameOverMeta.tone === "win" ? "🏆 Sonuç" : (currentGameOverMeta.tone === "loss" ? "✖ Sonuç" : "½ Sonuç");
+  } else {
+    btn.className = "result-reopen-btn";
+  }
+}
+
+function applyKingOutcomeDecorations(piecesLayer, pieces, isFinalPly, s) {
+  if (!isFinalPly || !currentGameOverMeta || !s || !s.game_over) return;
+  const meta = currentGameOverMeta;
+  const serverBlack = s.orientation === "black";
+  const myKingSym = serverBlack ? "k" : "K";
+  const oppKingSym = serverBlack ? "K" : "k";
+
+  let winKingSym = "";
+  let loseKingSym = "";
+  if (meta.tone === "win") {
+    winKingSym = myKingSym;
+    loseKingSym = oppKingSym;
+  } else if (meta.tone === "loss") {
+    winKingSym = oppKingSym;
+    loseKingSym = myKingSym;
+  }
+
+  const loseBadgeMap = {
+    checkmate: "#",
+    resign: "🏳",
+    timeout: "⏱",
+    abandon: "⚡"
+  };
+  const loseBadgeTxt = loseBadgeMap[meta.code] || "✕";
+
+  for (const slot of piecesLayer.querySelectorAll(".piece-slot")) {
+    const sym = slot.dataset.piece || "";
+    if (sym !== "K" && sym !== "k") continue;
+
+    if (meta.tone === "win" || meta.tone === "loss") {
+      if (sym === winKingSym) {
+        slot.classList.add("king-victor");
+        const b = document.createElement("span");
+        b.className = "king-badge win";
+        b.textContent = "👑";
+        slot.appendChild(b);
+      } else if (sym === loseKingSym) {
+        if (meta.code === "checkmate" || meta.code === "resign") {
+          slot.classList.add("king-defeated");
+        }
+        const b = document.createElement("span");
+        b.className = "king-badge loss";
+        b.textContent = loseBadgeTxt;
+        slot.appendChild(b);
+      }
+    } else if (meta.code !== "abort") {
+      const b = document.createElement("span");
+      b.className = "king-badge draw";
+      b.textContent = "½";
+      slot.appendChild(b);
+    }
+  }
 }
 
 
@@ -1533,6 +2174,10 @@ class LiveDashboard:
                 "promo": False,
             }],
             "game_over": False,
+            "game_over_outcome": "",
+            "game_over_reason": "",
+            "game_over_reason_code": "",
+            "game_over_id": 0,
             "eval_white_pct": 50.0,
             "eval_text": "0.0",
             "my_name": "",
@@ -1749,6 +2394,9 @@ class LiveDashboard:
             self.state["in_check_sq"] = ""
             self.state["moves_san"] = []
             self.state["game_over"] = False
+            self.state["game_over_outcome"] = ""
+            self.state["game_over_reason"] = ""
+            self.state["game_over_reason_code"] = ""
             self.state["history"] = [{
                 "fen": chess.STARTING_BOARD_FEN,
                 "uci": "",
@@ -2410,32 +3058,43 @@ def parse_game_over_details(
         else:
             outcome = "Berabere"
 
+    reason_code = "other"
     if outcome == "İptal":
         reason = "Oyun iptal edildi"
+        reason_code = "abort"
     elif any(k in combined for k in ("abandon", "left the game", "oyunu birakt", "ayrildi", "baglanti", "verlassen", "quitte", "desconect", "покинул")):
         reason = "Rakip oyunu bıraktı / bağlantısı koptu" if outcome == "Kazandın" else "Bağlantı koptu / oyun bırakıldı"
+        reason_code = "abandon"
     elif any(k in combined for k in ("resign", "terk", "cekildi", "aufgegeben", "rendid", "сдал")):
         reason = "Rakip terk etti" if outcome == "Kazandın" else ("Terk ettik" if outcome == "Kaybettin" else "Terk")
+        reason_code = "resign"
     elif any(k in combined for k in ("timeout", "time out", "on time", "flagged", "sure", "zaman", "zeit", "temps", "tiempo", "время")):
         reason = "Rakibin süresi bitti" if outcome == "Kazandın" else ("Süremiz bitti" if outcome == "Kaybettin" else "Süre bitti")
+        reason_code = "timeout"
     elif any(k in combined for k in ("checkmate", "sah mat", "schachmatt", "echec et mat", "jaque mate")) or (board is not None and board.is_checkmate()):
         reason = "Şah mat"
+        reason_code = "checkmate"
     elif any(k in combined for k in ("stalemate", "pat", "ahogado", "пат")) or (board is not None and board.is_stalemate()):
         reason = "Pat"
+        reason_code = "stalemate"
     elif any(k in combined for k in ("repetition", "tekrar", "wiederholung", "повторен")) or (board is not None and board.is_fivefold_repetition()):
         reason = "Üç kez tekrar"
+        reason_code = "repetition"
     elif any(k in combined for k in ("insufficient", "yetersiz", "ungenugend", "insuffisant", "недостаточ")) or (board is not None and board.is_insufficient_material()):
         reason = "Yetersiz taş"
+        reason_code = "insufficient"
     elif any(k in combined for k in ("agreement", "anlasma", "50-move", "50 hamle")):
         reason = "Anlaşmalı / kural beraberliği"
+        reason_code = "agreement"
     elif outcome == "Berabere":
         reason = "Beraberlik"
+        reason_code = "draw"
     else:
         fallback_txt = (subtitle or title).strip()
         reason = fallback_txt[:48] if fallback_txt else "Maç tamamlandı"
 
     tone = "win" if outcome == "Kazandın" else ("loss" if outcome == "Kaybettin" else "draw")
-    return {"outcome": outcome, "reason": reason, "tone": tone}
+    return {"outcome": outcome, "reason": reason, "reason_code": reason_code, "tone": tone}
 
 
 # ===================== İNSANSI FARE VE ZAMANLAMA =====================
@@ -3523,7 +4182,7 @@ class ChessComAdapter(BaseSiteAdapter):
     def start_new_game(self, prev_game_url: str = "") -> str:
         self._ws_game_info = {}
         self._callback_cache = {}
-        DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
+        DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log("[*] Chess.com yeni maç başlatılıyor...")
         self.load_play_page_reliably("https://www.chess.com/play/online")
         time.sleep(1.5)
@@ -4377,7 +5036,7 @@ class LichessAdapter(BaseSiteAdapter):
 
     def start_new_game(self, prev_game_url: str = "") -> str:
         cur_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
-        DASHBOARD.update(status=f"Lichess rakip aranıyor ({cur_tc})...", status_tone="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
+        DASHBOARD.update(status=f"Lichess rakip aranıyor ({cur_tc})...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log(f"[*] Lichess yeni maç başlatılıyor ({cur_tc})...")
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.0)
@@ -4783,9 +5442,9 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         if len(board.move_stack) >= 2:
             now_ts = time.time()
             if zero_clock_since["opp"] is not None and (now_ts - zero_clock_since["opp"]) >= 4.0:
-                return {"outcome": "Kazandın", "reason": "Rakibin süresi bitti", "tone": "win"}
+                return {"outcome": "Kazandın", "reason": "Rakibin süresi bitti", "reason_code": "timeout", "tone": "win"}
             if zero_clock_since["me"] is not None and (now_ts - zero_clock_since["me"]) >= 4.0:
-                return {"outcome": "Kaybettin", "reason": "Süremiz bitti", "tone": "loss"}
+                return {"outcome": "Kaybettin", "reason": "Süremiz bitti", "reason_code": "timeout", "tone": "loss"}
 
         return None
 
@@ -4810,10 +5469,20 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     def finish_game(info: dict):
         outcome = info["outcome"]
         reason = info["reason"]
+        reason_code = info.get("reason_code", "other")
         tone = info["tone"]
         summary = f"{outcome} • {reason}"
         DASHBOARD.record_outcome(outcome)
-        DASHBOARD.update(status=summary, status_tone=tone, game_over=True)
+        next_go_id = int(DASHBOARD.get_config("game_over_id", 0)) + 1
+        DASHBOARD.update(
+            status=summary,
+            status_tone=tone,
+            game_over=True,
+            game_over_outcome=outcome,
+            game_over_reason=reason,
+            game_over_reason_code=reason_code,
+            game_over_id=next_go_id,
+        )
         DASHBOARD.update_board(board, orientation)
         log(f"[+] Maç sona erdi -> {summary}")
         try:
