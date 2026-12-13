@@ -26,6 +26,33 @@ CLOUDFLARED_PATH = os.getenv("CLOUDFLARED_PATH", "./bin/cloudflared")
 MAX_GAMES = max(1, int((os.getenv("MAX_GAMES") or "1").strip()))
 ACCURACY_PROFILE = (os.getenv("ACCURACY_PROFILE") or "70-80").strip()
 LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
+GAME_MODE = (os.getenv("GAME_MODE") or "normal").strip().lower()
+if GAME_MODE not in ("normal", "friend_accept", "friend_link", "friend_challenge"):
+    GAME_MODE = "normal"
+FRIEND_TARGET = (os.getenv("FRIEND_TARGET") or "").strip()
+FRIENDLY_RATED = (os.getenv("FRIENDLY_RATED") or "casual").strip().lower()
+if FRIENDLY_RATED not in ("casual", "rated"):
+    FRIENDLY_RATED = "casual"
+
+if GAME_MODE == "friend_link" and FRIEND_TARGET:
+    _ft_low = FRIEND_TARGET.lower()
+    if "lichess.org" in _ft_low:
+        SITE = "lichess.org"
+    elif "chess.com" in _ft_low:
+        SITE = "chess.com"
+
+
+def extract_friend_username(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"lichess\.org/@/([A-Za-z0-9_-]+)", s, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"chess\.com/(?:member|players)/([A-Za-z0-9_-]+)", s, re.I)
+    if m:
+        return m.group(1)
+    return s.lstrip("@").split()[0].strip()
 
 # Sabit panel linki ayarları (GitHub Secrets üzerinden verilir)
 PANEL_TOKEN_ENV = (os.getenv("PANEL_TOKEN") or "").strip()
@@ -341,6 +368,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   .result-reopen-btn.show{display:inline-flex;align-items:center;gap:4px}
   .result-reopen-btn.loss{border-color:#7f2b2b;background:#3b1b1b;color:#fca5a5}
   .result-reopen-btn.draw{border-color:#785c22;background:#3a2f15;color:#fcd34d}
+
+  .pill.friendly{background:#233528;color:#86efac;border-color:#3c6e47;font-weight:700}
+  .vol-row{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:8px;background:#191815;border:1px solid var(--border)}
+  .vol-label{font-size:11px;font-weight:600;color:var(--muted);white-space:nowrap}
+  .vol-slider{flex:1;accent-color:var(--accent);height:5px;cursor:pointer}
+  .vol-pct{font-size:11px;font-weight:700;color:var(--text);min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>
@@ -350,6 +383,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="pills">
       <span id="scorePill" class="pill score">G:0 B:0 M:0</span>
       <span id="gamePill" class="pill">Maç 0/0</span>
+      <span id="modePill" class="pill friendly" style="display:none">🤝 Dostluk</span>
       <span id="accPill" class="pill">%--</span>
       <button id="ctrlToggleBtn" class="icon-btn" type="button" title="Canlı kontrol ayarları">⚙️</button>
       <button id="wakeBtn" class="icon-btn active" type="button" title="Ekranı açık tut">☀️</button>
@@ -370,6 +404,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="ctrl-head">
       <span class="ctrl-title">⚙️ Canlı Bot Kontrolü</span>
       <button id="ctrlLockBtn" class="btn-mini" type="button" style="display:none" title="Şifreyi temizle ve kilitle">🔒 Kilitle</button>
+    </div>
+
+    <div class="vol-row">
+      <span class="vol-label">🔊 Hamle Sesi</span>
+      <input id="volSlider" class="vol-slider" type="range" min="25" max="200" step="5" value="125">
+      <span id="volPct" class="vol-pct">%125</span>
+      <button id="volTestBtn" class="btn-mini" type="button" title="Sesi test et">Test</button>
     </div>
 
     <div id="ctrlLockView" class="ctrl-lock-view">
@@ -568,24 +609,49 @@ const WakeLockMgr = (() => {
   return { acquire, release, toggle, isSupported, isEnabled, isActive, setListener };
 })();
 
-// ===================== SES MOTORU (WEB AUDIO API) =====================
+// ===================== SES MOTORU (WEB AUDIO API - GÜÇLENDİRİLMİŞ) =====================
 const SoundFX = (() => {
   let ctx = null;
+  let masterGain = null;
+  let compressor = null;
   let enabled = true;
+  let volume = 1.25; // Varsayılan %125 (mobil hoparlörlerde net ve tok duyulsun)
   try {
     const saved = localStorage.getItem("chess_panel_sound");
     if (saved === "0") enabled = false;
+    const savedVol = parseFloat(localStorage.getItem("chess_panel_volume"));
+    if (!Number.isNaN(savedVol) && savedVol >= 0.2 && savedVol <= 2.0) {
+      volume = savedVol;
+    }
   } catch (e) {}
 
   function ensureCtx() {
     if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC) ctx = new AC();
+      if (AC) {
+        ctx = new AC();
+        compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.setValueAtTime(-8, ctx.currentTime);
+        compressor.knee.setValueAtTime(12, ctx.currentTime);
+        compressor.ratio.setValueAtTime(8, ctx.currentTime);
+        compressor.attack.setValueAtTime(0.002, ctx.currentTime);
+        compressor.release.setValueAtTime(0.08, ctx.currentTime);
+
+        masterGain = ctx.createGain();
+        masterGain.gain.setValueAtTime(volume, ctx.currentTime);
+
+        masterGain.connect(compressor);
+        compressor.connect(ctx.destination);
+      }
     }
     if (ctx && ctx.state === "suspended") {
       ctx.resume().catch(() => {});
     }
     return ctx;
+  }
+
+  function outNode(c) {
+    return masterGain || c.destination;
   }
 
   function unlock() {
@@ -598,7 +664,7 @@ const SoundFX = (() => {
     const buf = c.createBuffer(1, len, c.sampleRate);
     const data = buf.getChannelData(0);
     for (let i = 0; i < len; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.35));
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.42));
     }
     const src = c.createBufferSource();
     src.buffer = buf;
@@ -608,12 +674,12 @@ const SoundFX = (() => {
     filt.Q.setValueAtTime(q, startTime);
     const g = c.createGain();
     g.gain.setValueAtTime(gainVal, startTime);
-    g.gain.exponentialRampToValueAtTime(0.0008, startTime + duration);
+    g.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
     src.connect(filt);
     filt.connect(g);
-    g.connect(c.destination);
+    g.connect(outNode(c));
     src.start(startTime);
-    src.stop(startTime + duration + 0.01);
+    src.stop(startTime + duration + 0.015);
   }
 
   function tone(c, startTime, duration, fStart, fEnd, gainVal, type = "triangle") {
@@ -622,34 +688,38 @@ const SoundFX = (() => {
     osc.type = type;
     osc.frequency.setValueAtTime(fStart, startTime);
     if (fEnd !== fStart) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(25, fEnd), startTime + duration);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(30, fEnd), startTime + duration);
     }
     g.gain.setValueAtTime(gainVal, startTime);
-    g.gain.exponentialRampToValueAtTime(0.0008, startTime + duration);
+    g.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
     osc.connect(g);
-    g.connect(c.destination);
+    g.connect(outNode(c));
     osc.start(startTime);
-    osc.stop(startTime + duration + 0.01);
+    osc.stop(startTime + duration + 0.015);
   }
 
   function playWoodTap(vol = 1.0, offset = 0) {
     const c = ensureCtx();
     if (!c || c.state !== "running") return;
     const t = c.currentTime + offset;
-    noiseBurst(c, t, 0.042, 920, 1.8, 0.28 * vol, "bandpass");
-    tone(c, t, 0.055, 250, 92, 0.24 * vol, "triangle");
+    // 1) Keskin ahşap vuruş atağı (telefon hoparlöründe net duyulan orta-üst frekans)
+    noiseBurst(c, t, 0.032, 1850, 0.85, 1.15 * vol, "bandpass");
+    // 2) Tok tahta gövde tınısı
+    noiseBurst(c, t, 0.068, 780, 1.0, 1.05 * vol, "lowpass");
+    tone(c, t, 0.072, 320, 105, 0.95 * vol, "triangle");
+    tone(c, t, 0.045, 640, 230, 0.55 * vol, "sine");
   }
 
   function playCapture(vol = 1.0) {
     const c = ensureCtx();
     if (!c || c.state !== "running") return;
     const t = c.currentTime;
-    // 1. Taşların çarpışma tıkırtısı
-    noiseBurst(c, t, 0.036, 1750, 1.5, 0.36 * vol, "bandpass");
-    tone(c, t, 0.045, 390, 145, 0.26 * vol, "triangle");
-    // 2. Tahtaya tok oturuş + düşen taş vuruşu
-    noiseBurst(c, t + 0.042, 0.068, 620, 1.1, 0.42 * vol, "lowpass");
-    tone(c, t + 0.042, 0.085, 195, 62, 0.34 * vol, "sine");
+    // 1) Taşların sert çarpışma şaklaması
+    noiseBurst(c, t, 0.038, 2200, 0.8, 1.35 * vol, "bandpass");
+    tone(c, t, 0.052, 460, 155, 0.92 * vol, "triangle");
+    // 2) Tahtaya ağır oturuş
+    noiseBurst(c, t + 0.038, 0.082, 720, 1.0, 1.30 * vol, "lowpass");
+    tone(c, t + 0.038, 0.098, 235, 72, 1.05 * vol, "sine");
   }
 
   function playCheck(isCapture, vol = 1.0) {
@@ -657,14 +727,14 @@ const SoundFX = (() => {
     else playWoodTap(vol);
     const c = ensureCtx();
     if (!c || c.state !== "running") return;
-    const t = c.currentTime + 0.055;
-    tone(c, t, 0.17, 880, 860, 0.15 * vol, "sine");
-    tone(c, t + 0.015, 0.19, 1320, 1300, 0.09 * vol, "triangle");
+    const t = c.currentTime + 0.052;
+    tone(c, t, 0.19, 987.77, 960, 0.55 * vol, "sine");
+    tone(c, t + 0.016, 0.21, 1479.98, 1450, 0.38 * vol, "triangle");
   }
 
   function playCastle(vol = 1.0) {
-    playWoodTap(vol * 0.92, 0);
-    playWoodTap(vol * 0.85, 0.085);
+    playWoodTap(vol * 1.0, 0);
+    playWoodTap(vol * 0.92, 0.088);
   }
 
   function playPromote(isCapture, vol = 1.0) {
@@ -672,9 +742,10 @@ const SoundFX = (() => {
     else playWoodTap(vol);
     const c = ensureCtx();
     if (!c || c.state !== "running") return;
-    const t = c.currentTime + 0.06;
-    tone(c, t, 0.11, 587.3, 587.3, 0.12 * vol, "sine");
-    tone(c, t + 0.075, 0.16, 880, 880, 0.14 * vol, "sine");
+    const t = c.currentTime + 0.055;
+    tone(c, t, 0.12, 587.33, 587.33, 0.46 * vol, "sine");
+    tone(c, t + 0.075, 0.14, 880.0, 880.0, 0.48 * vol, "sine");
+    tone(c, t + 0.15, 0.20, 1174.66, 1174.66, 0.50 * vol, "sine");
   }
 
   function playGameOver(toneName, reasonCode = "") {
@@ -683,35 +754,34 @@ const SoundFX = (() => {
     if (!c || c.state !== "running") return;
     let t = c.currentTime;
     if (reasonCode === "timeout") {
-      // Dijital süre doldu alarm bip'leri
-      tone(c, t, 0.08, 1046.5, 1046.5, 0.12, "square");
-      tone(c, t + 0.11, 0.08, 1046.5, 1046.5, 0.12, "square");
-      t += 0.22;
+      tone(c, t, 0.09, 1046.5, 1046.5, 0.42, "square");
+      tone(c, t + 0.12, 0.09, 1046.5, 1046.5, 0.42, "square");
+      t += 0.24;
     } else if (reasonCode === "abandon") {
-      tone(c, t, 0.10, 620, 410, 0.10, "sine");
-      t += 0.13;
+      tone(c, t, 0.11, 620, 410, 0.38, "sine");
+      t += 0.14;
     }
 
     if (toneName === "win") {
-      tone(c, t, 0.15, 523.25, 523.25, 0.13, "sine");
-      tone(c, t + 0.10, 0.20, 659.25, 659.25, 0.13, "sine");
-      tone(c, t + 0.20, 0.28, 783.99, 783.99, 0.14, "sine");
+      tone(c, t, 0.16, 523.25, 523.25, 0.45, "sine");
+      tone(c, t + 0.10, 0.21, 659.25, 659.25, 0.46, "sine");
+      tone(c, t + 0.20, 0.30, 783.99, 783.99, 0.48, "sine");
       if (reasonCode === "checkmate" || reasonCode === "resign") {
-        tone(c, t + 0.30, 0.42, 1046.5, 1046.5, 0.15, "sine");
+        tone(c, t + 0.30, 0.44, 1046.5, 1046.5, 0.52, "sine");
       }
     } else if (toneName === "loss") {
-      tone(c, t, 0.18, 392.0, 370.0, 0.13, "triangle");
-      tone(c, t + 0.15, 0.22, 329.63, 311.13, 0.13, "triangle");
-      tone(c, t + 0.31, 0.40, 261.63, 240.0, 0.14, "triangle");
+      tone(c, t, 0.19, 392.0, 370.0, 0.44, "triangle");
+      tone(c, t + 0.15, 0.23, 329.63, 311.13, 0.44, "triangle");
+      tone(c, t + 0.31, 0.42, 261.63, 240.0, 0.46, "triangle");
     } else {
-      tone(c, t, 0.16, 440, 440, 0.10, "sine");
-      tone(c, t + 0.14, 0.28, 523.25, 523.25, 0.10, "sine");
+      tone(c, t, 0.17, 440, 440, 0.38, "sine");
+      tone(c, t + 0.14, 0.30, 523.25, 523.25, 0.40, "sine");
     }
   }
 
   function playForMove(entry, soft = false) {
     if (!enabled || !entry) return;
-    const vol = soft ? 0.65 : 1.0;
+    const vol = soft ? 0.72 : 1.0;
     const isCap = Boolean(entry.cap);
     const isChk = Boolean(entry.check);
     const isCastle = Boolean(entry.castle);
@@ -724,13 +794,28 @@ const SoundFX = (() => {
   }
 
   function isEnabled() { return enabled; }
+  function getVolume() { return volume; }
+
+  function setVolume(val, testTap = false) {
+    const v = Math.max(0.2, Math.min(2.0, Number(val) || 1.25));
+    volume = v;
+    try { localStorage.setItem("chess_panel_volume", String(v)); } catch (e) {}
+    const c = ensureCtx();
+    if (masterGain && c) {
+      masterGain.gain.setValueAtTime(v, c.currentTime);
+    }
+    if (testTap && enabled) {
+      setTimeout(() => playWoodTap(0.9), 20);
+    }
+    return volume;
+  }
 
   function toggle() {
     enabled = !enabled;
     try { localStorage.setItem("chess_panel_sound", enabled ? "1" : "0"); } catch (e) {}
     if (enabled) {
       ensureCtx();
-      setTimeout(() => playWoodTap(0.55), 30);
+      setTimeout(() => playWoodTap(0.8), 30);
     }
     return enabled;
   }
@@ -739,7 +824,7 @@ const SoundFX = (() => {
   window.addEventListener("touchstart", unlock, { passive: true });
   window.addEventListener("keydown", unlock, { passive: true });
 
-  return { playForMove, playGameOver, isEnabled, toggle, unlock };
+  return { playForMove, playGameOver, playWoodTap, isEnabled, getVolume, setVolume, toggle, unlock };
 })();
 
 // ===================== TAHTA, ANİMASYON VE İNCELEME MOTORU =====================
@@ -1240,6 +1325,11 @@ function render(s) {
   document.getElementById("scorePill").textContent = `G:${s.wins || 0} B:${s.draws || 0} M:${s.losses || 0}`;
   document.getElementById("gamePill").textContent = `Maç ${s.game_idx}/${s.max_games}`;
   document.getElementById("accPill").textContent = `%${s.accuracy_profile}`;
+  const modePill = document.getElementById("modePill");
+  if (modePill) {
+    const isFr = s.game_mode && s.game_mode !== "normal";
+    modePill.style.display = isFr ? "inline-block" : "none";
+  }
 
   const statusEl = document.getElementById("statusText");
   statusEl.textContent = s.status || "Hazır";
@@ -1373,6 +1463,33 @@ function initControls() {
     });
   }
   WakeLockMgr.acquire();
+
+  const volSlider = document.getElementById("volSlider");
+  const volPct = document.getElementById("volPct");
+  const volTestBtn = document.getElementById("volTestBtn");
+  const syncVolUI = () => {
+    const pct = Math.round(SoundFX.getVolume() * 100);
+    if (volSlider) volSlider.value = String(pct);
+    if (volPct) volPct.textContent = `%${pct}`;
+  };
+  syncVolUI();
+  if (volSlider) {
+    volSlider.addEventListener("input", () => {
+      const pct = parseInt(volSlider.value, 10) || 125;
+      if (volPct) volPct.textContent = `%${pct}`;
+      SoundFX.setVolume(pct / 100, false);
+    });
+    volSlider.addEventListener("change", () => {
+      const pct = parseInt(volSlider.value, 10) || 125;
+      SoundFX.setVolume(pct / 100, true);
+    });
+  }
+  if (volTestBtn) {
+    volTestBtn.addEventListener("click", () => {
+      SoundFX.unlock();
+      SoundFX.playWoodTap(1.0);
+    });
+  }
 
   const soundBtn = document.getElementById("soundBtn");
   const syncSoundBtn = () => {
@@ -2141,6 +2258,9 @@ class LiveDashboard:
         self._watchdog_thread: threading.Thread | None = None
         self.state = {
             "site": SITE,
+            "game_mode": GAME_MODE,
+            "friend_target": FRIEND_TARGET,
+            "friendly_rated": FRIENDLY_RATED,
             "status": "Başlatılıyor...",
             "status_tone": "",
             "game_idx": 0,
@@ -3689,7 +3809,7 @@ class BaseSiteAdapter:
     def login(self):
         raise NotImplementedError
 
-    def start_new_game(self, prev_game_url: str = "") -> str:
+    def start_new_game(self, prev_game_url: str = "", game_idx: int = 1) -> str:
         raise NotImplementedError
 
     def detect_player_color(self) -> chess.Color:
@@ -4179,7 +4299,329 @@ class ChessComAdapter(BaseSiteAdapter):
             time.sleep(0.4)
         return False
 
-    def start_new_game(self, prev_game_url: str = "") -> str:
+    def try_accept_incoming_challenge(self, target_user: str = "") -> bool:
+        target_clean = extract_friend_username(target_user).lower()
+        clicked = safe_evaluate(self.page, f"""
+        () => {{
+            const target = {json.dumps(target_clean)};
+            const vis = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 12 && r.height > 12;
+            }};
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+
+            // 1) Doğrudan meydan okuma kabul butonları
+            const directSels = [
+                '[data-cy="accept-challenge"]',
+                '[data-cy="challenge-accept-button"]',
+                '.challenge-accept-button',
+                '.challenge-notification button[class*="primary"]',
+                '.incoming-challenge button[class*="primary"]',
+                '.challenge-item button[class*="primary"]',
+                '.challenge-card button[class*="primary"]',
+                '.toaster-component button[class*="primary"]'
+            ];
+            for (const sel of directSels) {{
+                for (const btn of document.querySelectorAll(sel)) {{
+                    if (!vis(btn) || btn.disabled) continue;
+                    const box = btn.closest('.challenge-notification, .incoming-challenge, .challenge-item, .challenge-card, .toaster-component, [class*="challenge"], [role="dialog"]') || btn.parentElement;
+                    const ctxTxt = norm(box ? box.innerText : btn.innerText);
+                    if (target && !ctxTxt.includes(target)) continue;
+                    btn.click();
+                    return true;
+                }}
+            }}
+
+            // 2) Genel challenge konteynerleri içinde Accept / Kabul Et butonu ara
+            const containers = document.querySelectorAll(
+                '[class*="challenge"], [data-cy*="challenge"], .toaster-component, .notification-component, [role="dialog"]'
+            );
+            for (const c of containers) {{
+                if (!vis(c)) continue;
+                const cTxt = norm(c.innerText);
+                if (!cTxt) continue;
+                if (cTxt.includes('cookie') || cTxt.includes('cerez') || cTxt.includes('privacy')) continue;
+                if (target && !cTxt.includes(target)) continue;
+                for (const btn of c.querySelectorAll('button, a')) {{
+                    if (!vis(btn) || btn.disabled) continue;
+                    const bTxt = norm(btn.innerText || btn.getAttribute('aria-label') || '');
+                    if (
+                        bTxt === 'accept' || bTxt.includes('accept') ||
+                        bTxt === 'kabul et' || bTxt.includes('kabul') ||
+                        bTxt === 'oyna' || bTxt === 'play'
+                    ) {{
+                        btn.click();
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }}
+        """, default=False)
+        if clicked:
+            log("[+] Chess.com dostluk maçı daveti kabul edildi!")
+            time.sleep(1.2)
+            return True
+        return False
+
+    def try_rematch_friendly(self, prev_game_url: str, timeout_sec: float = 28.0) -> str:
+        log("[*] Dostluk maçı rövanşı kontrol ediliyor...")
+        DASHBOARD.update(status="🤝 Rövanş bekleniyor...", status_tone="")
+        offered = False
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            if DASHBOARD.is_stop_requested():
+                return ""
+            cur = self.page.url
+            if ("/game/live/" in cur or re.search(r"/game/\d+", cur)) and cur != prev_game_url and not self.is_game_over():
+                log(f"[+] Rövanş maçı başladı: {cur}")
+                return cur
+
+            # Rakip rövanş teklif ettiyse veya rövanş butonu varsa tıkla
+            if self.try_accept_incoming_challenge(FRIEND_TARGET):
+                if self.wait_game_start(prev_game_url, timeout_sec=12):
+                    return self.page.url
+
+            if not offered:
+                for sel in [
+                    "[data-cy='game-over-rematch-button']",
+                    "button:has-text('Rematch')",
+                    "button:has-text('Rövanş')",
+                    "button:has-text('Tekrar Oyna')",
+                ]:
+                    try:
+                        loc = self.page.locator(sel).first
+                        if loc.is_visible(timeout=200):
+                            loc.click(timeout=2000)
+                            offered = True
+                            log("[*] Rövanş teklifi gönderildi, rakip bekleniyor...")
+                            break
+                    except Exception:
+                        pass
+            time.sleep(0.8)
+        return ""
+
+    def _configure_chesscom_friendly_options(self):
+        cur_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
+        tc_map = {
+            "10+0": ("10 min", "10 dk", "10|0", "10 | 0"),
+            "10+5": ("10 | 5", "10|5", "10+5"),
+            "5+0": ("5 min", "5 dk", "5|0", "5 | 0"),
+            "5+3": ("5 | 3", "5|3", "5+3"),
+            "3+0": ("3 min", "3 dk", "3|0", "3 | 0"),
+            "3+2": ("3 | 2", "3|2", "3+2"),
+        }
+        labels = tc_map.get(cur_tc, (cur_tc,))
+        # Süre seçiciyi açıp eşleşen süreyi seçmeyi dene
+        try:
+            selector_btn = self.page.locator(
+                ".time-selector-button-button, [data-cy='time-selector-button'], button[class*='time-selector']"
+            ).first
+            if selector_btn.is_visible(timeout=1200):
+                btn_txt = (selector_btn.inner_text() or "").strip().lower()
+                if not any(lbl.lower() in btn_txt for lbl in labels):
+                    selector_btn.click(timeout=2000)
+                    time.sleep(0.5)
+                    for lbl in labels:
+                        opt = self.page.locator(f"button:has-text('{lbl}')").first
+                        if opt.is_visible(timeout=400):
+                            opt.click(timeout=1500)
+                            time.sleep(0.4)
+                            break
+        except Exception:
+            pass
+
+        # Puansız / Puanlı anahtarını ayarla
+        want_rated = (FRIENDLY_RATED == "rated")
+        safe_evaluate(self.page, f"""
+        () => {{
+            const wantRated = {json.dumps(want_rated)};
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            for (const row of document.querySelectorAll('label, .cc-switch-component, [class*="rated"], .custom-game-options div')) {{
+                const txt = norm(row.innerText || '');
+                if (!txt || txt.length > 45) continue;
+                if (txt.includes('rated') || txt.includes('puanli') || txt.includes('dereceli')) {{
+                    const inp = row.querySelector('input[type="checkbox"]') || (row.tagName === 'INPUT' ? row : null);
+                    if (inp && Boolean(inp.checked) !== wantRated) {{
+                        inp.click();
+                        return true;
+                    }}
+                }}
+            }}
+            return false;
+        }}
+        """, default=False)
+
+    def _start_chesscom_friendly(self, mode: str, target: str, prev_game_url: str, game_idx: int) -> str:
+        self._ws_game_info = {}
+        self._callback_cache = {}
+        DASHBOARD.update(
+            game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="",
+            game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating=""
+        )
+
+        # Çoklu dostluk maçında önce rövanş dene
+        if game_idx > 1 and prev_game_url:
+            rematch_url = self.try_rematch_friendly(prev_game_url, timeout_sec=28.0)
+            if rematch_url:
+                self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
+                time.sleep(0.8)
+                return rematch_url
+            if mode == "friend_link":
+                log("[*] Rövanş başlamadı, yeni dostluk daveti kabul moduna geçiliyor...")
+                mode = "friend_accept"
+                target = ""
+
+        if mode == "friend_link":
+            if not target or not target.startswith("http"):
+                raise RuntimeError("Dostluk maçı davet linki geçersiz.")
+            DASHBOARD.update(status="🤝 Davet linkine bağlanılıyor...", status_tone="")
+            log(f"[*] Chess.com davet linki açılıyor: {target}")
+            self.load_play_page_reliably(target)
+            time.sleep(1.5)
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            deadline = time.time() + 120.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.wait_game_start(prev_game_url, timeout_sec=2):
+                    break
+                if self.try_accept_incoming_challenge(""):
+                    continue
+                if self.click_start_play_button(timeout_sec=1.5):
+                    time.sleep(1.0)
+                time.sleep(0.8)
+            else:
+                self.page.screenshot(path="debug_friendly_link_timeout.png")
+                raise RuntimeError("Chess.com davet linki ile maç başlatılamadı (zaman aşımı).")
+
+        elif mode == "friend_challenge":
+            friend_user = extract_friend_username(target)
+            if not friend_user:
+                raise RuntimeError("Meydan okunacak arkadaş kullanıcı adı boş.")
+            DASHBOARD.update(status=f"🤝 {friend_user} kullanıcısına meydan okunuyor...", status_tone="")
+            log(f"[*] Chess.com dostluk meydan okuması hazırlanıyor: {friend_user}")
+
+            sent = False
+            # Yöntem 1: Doğrudan kullanıcı profilinden Challenge butonu
+            try:
+                self.page.goto(f"https://www.chess.com/member/{friend_user}", wait_until="domcontentloaded", timeout=30000)
+                time.sleep(2.0)
+                self.pass_cf_if_needed()
+                dismiss_popups_and_banners(self.page, self.is_game_over)
+                for sel in [
+                    "[data-cy='profile-challenge-button']",
+                    "a[href*='/play/online/new']",
+                    "button:has-text('Challenge')",
+                    "button:has-text('Meydan Oku')",
+                    "a:has-text('Challenge')",
+                    "a:has-text('Meydan Oku')",
+                ]:
+                    loc = self.page.locator(sel).first
+                    if loc.is_visible(timeout=800):
+                        loc.click(timeout=2500)
+                        time.sleep(2.0)
+                        self._configure_chesscom_friendly_options()
+                        time.sleep(0.6)
+                        if self.click_start_play_button(timeout_sec=6.0):
+                            sent = True
+                            log(f"[+] {friend_user} kullanıcısına meydan okuma gönderildi!")
+                        break
+            except Exception as e:
+                log(f"[*] Profil üzerinden meydan okuma denenirken uyarı: {e}")
+
+            # Yöntem 2: /play/online/friend sayfasından arama
+            if not sent:
+                self.load_play_page_reliably("https://www.chess.com/play/online/friend")
+                time.sleep(1.8)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
+                try:
+                    search_inp = find_first_visible(self.page, [
+                        "input[type='search']",
+                        "input[placeholder*='Search' i]",
+                        "input[placeholder*='Ara' i]",
+                        "input[placeholder*='username' i]",
+                        "input[placeholder*='kullanıcı' i]",
+                        ".create-game-component input",
+                        "#board-layout-sidebar input",
+                    ], timeout_ms=7000)
+                    search_inp.click()
+                    search_inp.fill("")
+                    search_inp.type(friend_user, delay=55)
+                    time.sleep(1.8)
+                    row = self.page.locator(
+                        f"a:has-text('{friend_user}'), button:has-text('{friend_user}'), div[class*='friend']:has-text('{friend_user}')"
+                    ).first
+                    if row.is_visible(timeout=3500):
+                        row.click(timeout=2500)
+                        time.sleep(1.5)
+                        self._configure_chesscom_friendly_options()
+                        time.sleep(0.5)
+                        if self.click_start_play_button(timeout_sec=6.0):
+                            sent = True
+                            log(f"[+] {friend_user} kullanıcısına dostluk daveti gönderildi!")
+                except Exception as e:
+                    log(f"[!] Arkadaş arama ekranında uyarı: {e}")
+
+            DASHBOARD.update(status=f"🤝 {friend_user} daveti kabul etmesi bekleniyor...", status_tone="")
+            log(f"[*] {friend_user} kullanıcısının kabul etmesi (veya davet atması) bekleniyor...")
+            deadline = time.time() + 240.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.wait_game_start(prev_game_url, timeout_sec=2):
+                    break
+                self.try_accept_incoming_challenge(friend_user)
+                time.sleep(0.8)
+            else:
+                self.page.screenshot(path="debug_friendly_challenge_timeout.png")
+                raise RuntimeError(f"{friend_user} meydan okumayı 4 dakika içinde kabul etmedi.")
+
+        else:
+            # friend_accept: Gelen dostluk davetini bekle ve otomatik kabul et
+            filter_user = extract_friend_username(target)
+            wait_label = f"🤝 {filter_user} daveti bekleniyor..." if filter_user else "🤝 Dostluk daveti bekleniyor..."
+            DASHBOARD.update(status=wait_label, status_tone="")
+            log(f"[*] Chess.com {wait_label} (5 dk zaman aşımı)")
+            self.load_play_page_reliably("https://www.chess.com/play/online")
+            time.sleep(1.5)
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            deadline = time.time() + 300.0
+            last_tab_poke = 0.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.wait_game_start(prev_game_url, timeout_sec=2):
+                    break
+                if self.try_accept_incoming_challenge(filter_user):
+                    time.sleep(1.5)
+                    continue
+                now = time.time()
+                if now - last_tab_poke >= 12.0:
+                    last_tab_poke = now
+                    try:
+                        ch_tab = self.page.locator("[data-tab='challenges'], button[data-cy='challenges-tab']").first
+                        if ch_tab.is_visible(timeout=250):
+                            ch_tab.click(timeout=1000)
+                    except Exception:
+                        pass
+                time.sleep(0.8)
+            else:
+                self.page.screenshot(path="debug_friendly_accept_timeout.png")
+                raise RuntimeError("5 dakika içinde gelen dostluk daveti alınamadı.")
+
+        self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
+        time.sleep(1.0)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
+        log(f"[+] Dostluk maçı başladı: {self.page.url}")
+        return self.page.url
+
+    def start_new_game(self, prev_game_url: str = "", game_idx: int = 1) -> str:
+        if GAME_MODE != "normal":
+            return self._start_chesscom_friendly(GAME_MODE, FRIEND_TARGET, prev_game_url, game_idx)
         self._ws_game_info = {}
         self._callback_cache = {}
         DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
@@ -5034,7 +5476,300 @@ class LichessAdapter(BaseSiteAdapter):
         }
         """, default=False))
 
-    def start_new_game(self, prev_game_url: str = "") -> str:
+    def try_accept_incoming_challenge(self, target_user: str = "") -> bool:
+        target_clean = extract_friend_username(target_user).lower()
+        # 1) Üst bardaki meydan okuma (kılıçlar) rozeti varsa menüyü aç
+        try:
+            toggle = self.page.locator("#challenge-toggle").first
+            if toggle.is_visible(timeout=250):
+                has_badge = safe_evaluate(self.page, """
+                () => {
+                    const t = document.querySelector('#challenge-toggle');
+                    if (!t) return false;
+                    const cnt = parseInt(t.getAttribute('data-count') || '0', 10);
+                    if (cnt > 0) return true;
+                    const badge = t.querySelector('.data-count');
+                    if (badge && parseInt(badge.getAttribute('data-count') || badge.innerText || '0', 10) > 0) return true;
+                    return false;
+                }
+                """, default=False)
+                app_open = safe_evaluate(self.page, """
+                () => {
+                    const a = document.querySelector('#challenge-app');
+                    if (!a) return false;
+                    const r = a.getBoundingClientRect();
+                    return r.width > 50 && r.height > 30;
+                }
+                """, default=False)
+                if has_badge and not app_open:
+                    toggle.click(timeout=1500)
+                    time.sleep(0.5)
+        except Exception:
+            pass
+
+        # 2) Açık davet kutusundan veya davet sayfasından Accept butonuna tıkla
+        clicked = safe_evaluate(self.page, f"""
+        () => {{
+            const target = {json.dumps(target_clean)};
+            const vis = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 10 && r.height > 10;
+            }};
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+
+            // Challenge app listesindeki gelen davetler
+            for (const ch of document.querySelectorAll('#challenge-app .challenge, .challenge-app .challenge, .challenges .challenge')) {{
+                if (!vis(ch)) continue;
+                const txt = norm(ch.innerText);
+                if (target && !txt.includes(target)) continue;
+                const btn = ch.querySelector('button.accept, button.button-green, .accept');
+                if (btn && vis(btn)) {{
+                    btn.click();
+                    return true;
+                }}
+            }}
+
+            // Doğrudan davet linki sayfası (.challenge-page / .challenge-open)
+            const pageBtns = document.querySelectorAll(
+                '.challenge-page button.accept, .challenge-open button.accept, ' +
+                '.challenge-page button.button-green, .challenge-open button.button-green, ' +
+                'main.challenge button.button, button.accept'
+            );
+            for (const btn of pageBtns) {{
+                if (!vis(btn) || btn.disabled) continue;
+                const txt = norm(btn.innerText || btn.getAttribute('title') || '');
+                if (txt.includes('decline') || txt.includes('reddet') || txt.includes('cancel') || txt.includes('iptal')) continue;
+                btn.click();
+                return true;
+            }}
+            return false;
+        }}
+        """, default=False)
+        if clicked:
+            log("[+] Lichess dostluk daveti kabul edildi!")
+            time.sleep(1.0)
+            return True
+        return False
+
+    def try_rematch_friendly(self, prev_game_url: str, timeout_sec: float = 28.0) -> str:
+        log("[*] Lichess dostluk rövanşı kontrol ediliyor...")
+        DASHBOARD.update(status="🤝 Rövanş bekleniyor...", status_tone="")
+        offered = False
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            if DASHBOARD.is_stop_requested():
+                return ""
+            cur = self.page.url
+            if cur != prev_game_url and self.is_in_active_round_dom():
+                log(f"[+] Lichess rövanş maçı başladı: {cur}")
+                return cur
+
+            # Rakip rövanş teklif ettiyse anında kabul et, etmediyse bir kez teklif et
+            try:
+                glow = self.page.locator(".rcontrols .rematch.glowing, .rcontrols button.rematch-accept, .follow-up .rematch.glowing").first
+                if glow.is_visible(timeout=200):
+                    glow.click(timeout=2000)
+                    offered = True
+                    log("[+] Rakibin rövanş teklifi kabul edildi!")
+                    time.sleep(1.0)
+                    continue
+            except Exception:
+                pass
+
+            if not offered:
+                try:
+                    rm = self.page.locator(".rcontrols button.rematch, .follow-up button.rematch").first
+                    if rm.is_visible(timeout=200):
+                        rm.click(timeout=2000)
+                        offered = True
+                        log("[*] Lichess rövanş teklifi gönderildi, rakip bekleniyor...")
+                except Exception:
+                    pass
+
+            self.try_accept_incoming_challenge(FRIEND_TARGET)
+            time.sleep(0.7)
+        return ""
+
+    def _start_lichess_friendly(self, mode: str, target: str, prev_game_url: str, game_idx: int) -> str:
+        cur_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
+        DASHBOARD.update(
+            game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="",
+            game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating=""
+        )
+
+        # Çoklu dostluk maçında önce rövanş dene
+        if game_idx > 1 and prev_game_url:
+            rematch_url = self.try_rematch_friendly(prev_game_url, timeout_sec=28.0)
+            if rematch_url:
+                time.sleep(0.8)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
+                return rematch_url
+            if mode == "friend_link":
+                log("[*] Rövanş başlamadı, yeni dostluk daveti kabul moduna geçiliyor...")
+                mode = "friend_accept"
+                target = ""
+
+        if mode == "friend_link":
+            if not target or not target.startswith("http"):
+                raise RuntimeError("Lichess davet linki geçersiz.")
+            DASHBOARD.update(status="🤝 Lichess davet linkine katılınıyor...", status_tone="")
+            log(f"[*] Lichess davet linki açılıyor: {target}")
+            self.page.goto(target, wait_until="domcontentloaded", timeout=35000)
+            time.sleep(1.8)
+            self.pass_cf_if_needed()
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            deadline = time.time() + 120.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.is_cf_interstitial():
+                    self.pass_cf_if_needed()
+                if self.is_in_active_round_dom() and not self.is_game_over():
+                    break
+                self.try_accept_incoming_challenge("")
+                time.sleep(0.7)
+            else:
+                self.page.screenshot(path="debug_friendly_link_timeout.png")
+                raise RuntimeError("Lichess davet linki ile maç başlatılamadı (zaman aşımı).")
+
+        elif mode == "friend_challenge":
+            friend_user = extract_friend_username(target)
+            if not friend_user:
+                raise RuntimeError("Meydan okunacak Lichess kullanıcı adı boş.")
+            DASHBOARD.update(status=f"🤝 {friend_user} kullanıcısına meydan okunuyor ({cur_tc})...", status_tone="")
+            log(f"[*] Lichess dostluk meydan okuması açılıyor: {friend_user} ({cur_tc} | {FRIENDLY_RATED})")
+            self.page.goto(f"https://lichess.org/?user={friend_user}#friend", wait_until="domcontentloaded", timeout=35000)
+            time.sleep(2.2)
+            self.pass_cf_if_needed()
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            # Süre ve Puansız/Puanlı ayarlarını modal içinde uygula
+            m_tc = re.match(r"^\s*(\d+)\s*\+\s*(\d+)", cur_tc)
+            tc_min = int(m_tc.group(1)) if m_tc else 10
+            tc_inc = int(m_tc.group(2)) if m_tc else 0
+            want_rated = (FRIENDLY_RATED == "rated")
+
+            safe_evaluate(self.page, f"""
+            () => {{
+                const tcMin = {tc_min};
+                const tcInc = {tc_inc};
+                const wantRated = {json.dumps(want_rated)};
+
+                const setSliderNearest = (inp, targetVal) => {{
+                    if (!inp) return;
+                    const min = parseFloat(inp.min || '0');
+                    const max = parseFloat(inp.max || '38');
+                    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                    // Lichess slider indeksleri lineer olmayabilir; etiketi okuyarak en yakın adımı bul
+                    const parent = inp.closest('.time-choice, .increment-choice, .range, div');
+                    let bestIdx = null;
+                    let bestDiff = 99999;
+                    for (let i = min; i <= max; i++) {{
+                        nativeSetter.call(inp, String(i));
+                        inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        const txt = parent ? (parent.innerText || '') : '';
+                        const nums = txt.match(/\\d+(?:\\.\\d+)?/g);
+                        if (nums && nums.length > 0) {{
+                            const parsed = parseFloat(nums[nums.length - 1]);
+                            const diff = Math.abs(parsed - targetVal);
+                            if (diff < bestDiff) {{
+                                bestDiff = diff;
+                                bestIdx = i;
+                            }}
+                            if (diff === 0) break;
+                        }}
+                    }}
+                    if (bestIdx !== null) {{
+                        nativeSetter.call(inp, String(bestIdx));
+                        inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }}
+                }};
+
+                const modal = document.querySelector('#modal-wrap, .lobby__box, .challenge-setup') || document;
+                const timeInp = modal.querySelector('.time-choice input[type="range"], input[name="time"]');
+                const incInp = modal.querySelector('.increment-choice input[type="range"], input[name="increment"]');
+                setSliderNearest(timeInp, tcMin);
+                setSliderNearest(incInp, tcInc);
+
+                // Casual (0) vs Rated (1)
+                const modeVal = wantRated ? '1' : '0';
+                const modeRadio = modal.querySelector(`input[name="mode"][value="${{modeVal}}"]`);
+                if (modeRadio) {{
+                    modeRadio.click();
+                }} else {{
+                    const modeLabel = modal.querySelector(`label[for*="mode"][for*="${{wantRated ? 'rated' : 'casual'}}"]`);
+                    if (modeLabel) modeLabel.click();
+                }}
+            }}
+            """, default=None)
+
+            time.sleep(0.8)
+            try:
+                send_btn = find_first_visible(self.page, [
+                    "button.color-submits__button.random",
+                    ".color-submits button[value='random']",
+                    ".color-submits button:nth-child(2)",
+                    ".color-submits button",
+                    "#modal-wrap button[type='submit']",
+                ], timeout_ms=8000)
+                send_btn.click(timeout=2500)
+                log(f"[+] {friend_user} kullanıcısına Lichess meydan okuması gönderildi!")
+            except Exception as e:
+                log(f"[!] Lichess meydan okuma butonu uyarısı: {e}")
+
+            DASHBOARD.update(status=f"🤝 {friend_user} kabul etmesi bekleniyor...", status_tone="")
+            deadline = time.time() + 240.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.is_cf_interstitial():
+                    self.pass_cf_if_needed()
+                cur = self.page.url
+                if cur != prev_game_url and self.is_in_active_round_dom() and not self.is_game_over():
+                    break
+                self.try_accept_incoming_challenge(friend_user)
+                time.sleep(0.7)
+            else:
+                self.page.screenshot(path="debug_friendly_challenge_timeout.png")
+                raise RuntimeError(f"{friend_user} Lichess davetini 4 dakika içinde kabul etmedi.")
+
+        else:
+            # friend_accept
+            filter_user = extract_friend_username(target)
+            wait_label = f"🤝 Lichess {filter_user} daveti bekleniyor..." if filter_user else "🤝 Lichess dostluk daveti bekleniyor..."
+            DASHBOARD.update(status=wait_label, status_tone="")
+            log(f"[*] {wait_label} (5 dk zaman aşımı)")
+            self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
+            time.sleep(2.0)
+            self.pass_cf_if_needed()
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            deadline = time.time() + 300.0
+            while time.time() < deadline:
+                if DASHBOARD.is_stop_requested():
+                    return ""
+                if self.is_cf_interstitial():
+                    self.pass_cf_if_needed()
+                cur = self.page.url
+                if cur != prev_game_url and self.is_in_active_round_dom() and not self.is_game_over():
+                    break
+                self.try_accept_incoming_challenge(filter_user)
+                time.sleep(0.8)
+            else:
+                self.page.screenshot(path="debug_friendly_accept_timeout.png")
+                raise RuntimeError("5 dakika içinde Lichess dostluk daveti alınamadı.")
+
+        time.sleep(0.8)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
+        log(f"[+] Lichess dostluk maçı başladı: {self.page.url}")
+        return self.page.url
+
+    def start_new_game(self, prev_game_url: str = "", game_idx: int = 1) -> str:
+        if GAME_MODE != "normal":
+            return self._start_lichess_friendly(GAME_MODE, FRIEND_TARGET, prev_game_url, game_idx)
         cur_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
         DASHBOARD.update(status=f"Lichess rakip aranıyor ({cur_tc})...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log(f"[*] Lichess yeni maç başlatılıyor ({cur_tc})...")
@@ -5634,9 +6369,10 @@ def build_adapter(context, page, mouse: HumanMouse) -> BaseSiteAdapter:
 
 
 def main():
+    mode_str = f" | Mod: {GAME_MODE}" + (f" ({FRIEND_TARGET})" if FRIEND_TARGET else "") if GAME_MODE != "normal" else ""
     log(
         f"[*] Site: {SITE} | Süre: {TIME_CONTROL} | Maç: {MAX_GAMES} | "
-        f"Doğruluk: %{ACCURACY_PROFILE} | Düşünme: {MIN_THINK_SEC:.1f}s - {MAX_THINK_SEC:.1f}s"
+        f"Doğruluk: %{ACCURACY_PROFILE} | Düşünme: {MIN_THINK_SEC:.1f}s - {MAX_THINK_SEC:.1f}s{mode_str}"
     )
     DASHBOARD.start()
 
@@ -5674,8 +6410,8 @@ def main():
                 game_idx += 1
                 DASHBOARD.update(game_idx=game_idx)
                 log(f"========== MAÇ {game_idx}/{cur_max} ==========")
-                prev_url = adapter.start_new_game(prev_game_url=prev_url)
-                if DASHBOARD.is_stop_requested():
+                prev_url = adapter.start_new_game(prev_game_url=prev_url, game_idx=game_idx)
+                if DASHBOARD.is_stop_requested() or not prev_url:
                     break
                 play_single_game(adapter, engine, prev_url)
                 if DASHBOARD.is_stop_requested():
