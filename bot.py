@@ -3944,6 +3944,7 @@ class ChessComAdapter(BaseSiteAdapter):
         self._api_rating_cache: dict[str, tuple[str, float]] = {}
         self._ws_game_info: dict[str, str] = {}
         self._callback_cache: dict[str, dict[str, str]] = {}
+        self._failed_asset_count: int = 0
         self._attach_network_sniffer()
 
     def _extract_players_from_payload(self, obj, depth: int = 0):
@@ -4036,9 +4037,18 @@ class ChessComAdapter(BaseSiteAdapter):
             except Exception:
                 pass
 
+        def on_req_failed(req):
+            try:
+                rtype = getattr(req, "resource_type", "") or ""
+                if rtype in ("stylesheet", "script"):
+                    self._failed_asset_count += 1
+            except Exception:
+                pass
+
         try:
             self.page.on("websocket", on_ws)
             self.page.on("response", on_response)
+            self.page.on("requestfailed", on_req_failed)
         except Exception:
             pass
 
@@ -4161,15 +4171,43 @@ class ChessComAdapter(BaseSiteAdapter):
         """, default=None)
 
     def is_play_ui_rendered(self) -> dict:
-        """Sayfanın CSS/JS ve satranç tahtasıyla düzgün yüklenip yüklenmediğini denetler."""
+        """Sayfanın CSS/JS, satranç tahtası ve yerleşimiyle gerçekten düzgün yüklenip yüklenmediğini denetler."""
         res = safe_evaluate(self.page, """
         () => {
             const board = document.querySelector('wc-chess-board, chess-board');
             const br = board ? board.getBoundingClientRect() : null;
-            const hasBoard = !!(br && br.width >= 180 && br.height >= 180);
-            const hasSidebar = !!document.querySelector(
+            const hasBoard = !!(br && br.width >= 200 && br.height >= 200);
+            const boardTop = br ? Math.round(br.top) : -1;
+
+            const sbEl = document.querySelector(
                 '#board-layout-sidebar, .board-layout-sidebar, .create-game-component, .new-game-index-component, .quick-play-component'
             );
+            const sbr = sbEl ? sbEl.getBoundingClientRect() : null;
+            const hasSidebar = !!(sbr && sbr.width >= 160 && sbr.height >= 160);
+            const sidebarTop = sbr ? Math.round(sbr.top) : -1;
+
+            // CSS yüklenmediğinde sol menü tüm sayfa genişliğine yayılır ve "İçeriğe geçiş yapın / Skip to content" görünür olur
+            const navEl = document.querySelector('#sb, .nav-panel-component, nav[data-cy="nav"]');
+            const navRect = navEl ? navEl.getBoundingClientRect() : null;
+            const navBroken = !!(navRect && navRect.width > 420);
+
+            let skipLinkBroken = false;
+            for (const el of document.querySelectorAll('a, button')) {
+                const t = (el.innerText || '').trim().toLowerCase();
+                if (t === 'içeriğe geçiş yapın' || t === 'skip to content') {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 80 && r.height > 20 && r.top >= 0 && r.top < 500 && r.left >= 0) {
+                        skipLinkBroken = true;
+                        break;
+                    }
+                }
+            }
+
+            let brokenImgs = 0;
+            for (const img of document.querySelectorAll('img')) {
+                if (img.complete && img.naturalWidth === 0) brokenImgs++;
+            }
+
             let loadedSheets = 0;
             for (const s of document.styleSheets) {
                 try {
@@ -4179,10 +4217,23 @@ class ChessComAdapter(BaseSiteAdapter):
                     loadedSheets++;
                 }
             }
+
+            // Gerçekten düzgün render: tahta görünür ve üst alanda olmalı, CSS kırık olmamalı
+            const layoutOk = !navBroken && !skipLinkBroken && hasBoard && boardTop >= -40 && boardTop < 420;
+            const hasActiveGameOrSidebar = hasSidebar || !!document.querySelector(
+                '.clock-component, .resign-button-component, button[data-cy="new-game-index-play"]'
+            );
+            const ready = layoutOk && hasActiveGameOrSidebar;
+
             return {
-                ready: hasBoard || hasSidebar,
+                ready,
                 hasBoard,
+                boardTop,
                 hasSidebar,
+                sidebarTop,
+                navBroken,
+                skipLinkBroken,
+                brokenImgs,
                 loadedSheets,
                 title: document.title || '',
                 url: window.location.href || ''
@@ -4191,31 +4242,64 @@ class ChessComAdapter(BaseSiteAdapter):
         """, default={})
         return res if isinstance(res, dict) else {"ready": False}
 
-    def clear_browser_cache(self):
+    def clear_browser_cache(self, disable_cache: bool = False):
+        try:
+            safe_evaluate(self.page, """
+            async () => {
+                if ('serviceWorker' in navigator) {
+                    const regs = await navigator.serviceWorker.getRegistrations();
+                    for (const r of regs) { try { await r.unregister(); } catch (e) {} }
+                }
+                if ('caches' in window) {
+                    const keys = await caches.keys();
+                    for (const k of keys) { try { await caches.delete(k); } catch (e) {} }
+                }
+            }
+            """, default=None)
+        except Exception:
+            pass
         try:
             cdp = self.context.new_cdp_session(self.page)
+            cdp.send("Network.enable")
             cdp.send("Network.clearBrowserCache")
+            if disable_cache:
+                cdp.send("Network.setCacheDisabled", {"cacheDisabled": True})
             cdp.detach()
         except Exception:
             pass
 
     def load_play_page_reliably(self, url: str = "https://www.chess.com/play/online") -> bool:
-        """CDN/CSS kesintisinde bozuk yüklenen Chess.com sayfasını algılayıp otomatik yeniler."""
-        for attempt in range(1, 4):
+        """CDN/CSS kesintisinde bozuk yüklenen Chess.com sayfasını algılayıp önbelleği sıfırlayarak yeniler."""
+        for attempt in range(1, 6):
+            self._failed_asset_count = 0
             try:
                 if attempt == 1:
                     self.page.goto(url, wait_until="load", timeout=35000)
                 else:
-                    log(f"[*] Sayfa eksik/CSS'siz yüklendi, önbellek temizlenip yeniden deneniyor ({attempt}/3)...")
-                    self.clear_browser_cache()
-                    self.page.goto(url, wait_until="load", timeout=35000)
+                    log(f"[*] Sayfa eksik/CSS'siz yüklendi, önbellek temizlenip yeniden deneniyor ({attempt}/5)...")
+                    self.clear_browser_cache(disable_cache=True)
+                    # 4. denemede CDN oturumunu tazelemek için önce ana sayfaya uğra
+                    if attempt == 4 and "/play/" in url:
+                        try:
+                            self.page.goto("https://www.chess.com/home", wait_until="domcontentloaded", timeout=25000)
+                            time.sleep(2.5)
+                            self.pass_cf_if_needed()
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            self.page.goto("about:blank", timeout=10000)
+                        except Exception:
+                            pass
+                        time.sleep(min(6.0, 1.5 * attempt))
+                    self.page.goto(url, wait_until="load", timeout=40000)
             except Exception as e:
-                log(f"[*] Sayfa yükleme zaman aşımı ({attempt}/3), DOM kontrol ediliyor: {str(e)[:80]}")
+                log(f"[*] Sayfa yükleme zaman aşımı ({attempt}/5), DOM kontrol ediliyor: {str(e)[:80]}")
 
             self.pass_cf_if_needed()
 
-            # JS bileşenlerinin (tahta / yan panel) DOM'a yerleşmesi için bekle
-            deadline = time.time() + 8.0
+            # JS ve CSS bileşenlerinin (tahta + yan panel) düzgün yerleşmesi için bekle
+            deadline = time.time() + 10.0
             while time.time() < deadline:
                 state = self.is_play_ui_rendered()
                 if state.get("ready"):
@@ -4224,9 +4308,11 @@ class ChessComAdapter(BaseSiteAdapter):
 
             state = self.is_play_ui_rendered()
             log(
-                f"[!] Play arayüzü henüz yüklenmedi (deneme {attempt}/3 | "
-                f"board={state.get('hasBoard')} sidebar={state.get('hasSidebar')} "
-                f"css={state.get('loadedSheets')} url={state.get('url')})"
+                f"[!] Play arayüzü eksik/bozuk yüklendi (deneme {attempt}/5 | "
+                f"board={state.get('hasBoard')} top={state.get('boardTop')} "
+                f"sidebar={state.get('hasSidebar')} navBroken={state.get('navBroken')} "
+                f"skipLink={state.get('skipLinkBroken')} css={state.get('loadedSheets')} "
+                f"failedAssets={self._failed_asset_count} url={state.get('url')})"
             )
             time.sleep(2.0)
 
@@ -4262,9 +4348,14 @@ class ChessComAdapter(BaseSiteAdapter):
             for sel in sels:
                 try:
                     loc = self.page.locator(sel).first
+                    if loc.count() > 0:
+                        try:
+                            loc.scroll_into_view_if_needed(timeout=600)
+                        except Exception:
+                            pass
                     if loc.is_visible(timeout=200):
                         box = loc.bounding_box()
-                        if box and box["width"] >= 100:
+                        if box and box["width"] >= 100 and box["height"] >= 28:
                             log(f"[*] Başlat butonu seçiciyle bulundu: {sel}")
                             tx = box["x"] + box["width"] * random.uniform(0.32, 0.68)
                             ty = box["y"] + box["height"] * random.uniform(0.32, 0.68)
@@ -4665,7 +4756,12 @@ class ChessComAdapter(BaseSiteAdapter):
 
             if not self.click_start_play_button(timeout_sec=12.0):
                 st = self.is_play_ui_rendered()
-                log(f"[!] Hata anı durum -> board={st.get('hasBoard')} sidebar={st.get('hasSidebar')} css={st.get('loadedSheets')} url={st.get('url')}")
+                log(
+                    f"[!] Hata anı durum -> board={st.get('hasBoard')} top={st.get('boardTop')} "
+                    f"sidebar={st.get('hasSidebar')} navBroken={st.get('navBroken')} "
+                    f"skipLink={st.get('skipLinkBroken')} css={st.get('loadedSheets')} "
+                    f"failedAssets={self._failed_asset_count} url={st.get('url')}"
+                )
                 self.page.screenshot(path="debug_no_play_button.png")
                 raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
 
