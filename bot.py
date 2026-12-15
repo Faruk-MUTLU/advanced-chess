@@ -3767,27 +3767,86 @@ class BaseSiteAdapter:
     def has_turnstile_widget(self) -> bool:
         if self.is_cf_interstitial():
             return True
+        # 1) Child frames kontrolü (Shadow DOM içindeki Cloudflare iframe'lerini bile yakalar)
+        try:
+            for fr in self.page.frames:
+                u = (fr.url or "").lower()
+                if "challenges.cloudflare.com" in u or "turnstile" in u:
+                    try:
+                        b = fr.frame_element().bounding_box()
+                        if b and b["width"] > 40 and b["height"] > 20:
+                            return True
+                    except Exception:
+                        return True
+        except Exception:
+            pass
+
+        # 2) Doğrudan seçiciler
         for sel in [
             "iframe[src*='challenges.cloudflare.com']",
             "iframe[src*='turnstile']",
-            "iframe[title*='Cloudflare']",
+            "iframe[title*='Cloudflare' i]",
+            "iframe[title*='human' i]",
             ".cf-turnstile",
             "[id*='turnstile']",
             "#challenge-stage"
         ]:
             try:
-                if self.page.locator(sel).first.is_visible(timeout=350):
+                if self.page.locator(sel).first.is_visible(timeout=250):
                     return True
             except Exception:
                 pass
-        return False
+
+        # 3) Oyun içi doğrulama penceresi metin kontrolü (TR/EN: "İlerlemek için kutuyu işaretleyin." / "Check the box")
+        return bool(safe_evaluate(self.page, """
+        () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 120 && r.height > 40;
+            };
+            const modals = document.querySelectorAll(
+                '[role="dialog"], .cc-modal-component, .cc-modal-body, .modal-container-component, [class*="captcha"], [class*="turnstile"], [class*="challenge"]'
+            );
+            for (const m of modals) {
+                if (!vis(m)) continue;
+                const t = norm(m.innerText || '');
+                if (
+                    t.includes('kutuyu isaretleyin') ||
+                    t.includes('check the box') ||
+                    t.includes('verify you are human') ||
+                    t.includes('insan oldugunuzu dogrulayin') ||
+                    t.includes('verifies you are not a bot')
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        """, default=False))
 
     def find_turnstile_box(self) -> dict | None:
+        # 1) En güvenilir yöntem: doğrudan Cloudflare iframe'inin frame_element() kutusu (Shadow DOM dahil!)
+        try:
+            for fr in self.page.frames:
+                u = (fr.url or "").lower()
+                if "challenges.cloudflare.com" in u or "turnstile" in u:
+                    try:
+                        b = fr.frame_element().bounding_box()
+                        if b and 40 < b["width"] < 650 and 20 < b["height"] < 220:
+                            return b
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        # 2) Standart seçiciler
         for sel in [
             "iframe[src*='challenges.cloudflare.com']",
             "iframe[src*='turnstile']",
-            "iframe[title*='Cloudflare']",
-            "iframe[title*='human']",
+            "iframe[title*='Cloudflare' i]",
+            "iframe[title*='human' i]",
             ".cf-turnstile",
             "[id*='turnstile']",
             "[data-sitekey]",
@@ -3795,15 +3854,48 @@ class BaseSiteAdapter:
         ]:
             try:
                 el = self.page.locator(sel).first
-                if el.is_visible(timeout=500):
+                if el.is_visible(timeout=400):
                     b = el.bounding_box()
                     if b and 40 < b["width"] < 650 and 20 < b["height"] < 220:
                         return b
             except Exception:
                 pass
 
+        # 3) Deep DOM + Shadow DOM taraması ve modal metin bazlı konum tahmini
         return safe_evaluate(self.page, """
         () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const allNodes = [];
+            const walk = (root) => {
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    allNodes.push(n);
+                    if (n.shadowRoot) {
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }
+            };
+            walk(document.body);
+
+            // Önce görünür Cloudflare / Turnstile iframe'i ara
+            for (const el of allNodes) {
+                if (el.tagName === 'IFRAME') {
+                    const src = (el.getAttribute('src') || '').toLowerCase();
+                    const title = (el.getAttribute('title') || '').toLowerCase();
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 200 && r.width <= 480 && r.height >= 45 && r.height <= 140) {
+                        if (src.includes('cloudflare') || src.includes('turnstile') || title.includes('cloudflare') || title.includes('human') || r.top > 40) {
+                            return { x: r.left, y: r.top, width: r.width, height: r.height };
+                        }
+                    }
+                }
+            }
+
+            // cf-turnstile-response input'unun kapsayıcısı
             const inp = document.querySelector('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
             if (inp) {
                 let el = inp.parentElement;
@@ -3816,22 +3908,35 @@ class BaseSiteAdapter:
                 }
             }
 
-            for (const el of document.querySelectorAll('iframe, div')) {
+            // Turnstile / challenge div kapsayıcısı
+            for (const el of allNodes) {
                 const r = el.getBoundingClientRect();
-                if (r.width >= 240 && r.width <= 360 && r.height >= 55 && r.height <= 95 && r.top > 80) {
-                    const idCls = ((el.id || '') + ' ' + (el.className || '')).toLowerCase();
-                    if (el.tagName === 'IFRAME' || el.shadowRoot || idCls.includes('turnstile') || idCls.includes('challenge') || idCls.includes('cf-')) {
+                if (r.width >= 240 && r.width <= 380 && r.height >= 55 && r.height <= 100 && r.top > 40) {
+                    const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+                    if (el.shadowRoot || idCls.includes('turnstile') || idCls.includes('challenge') || idCls.includes('cf-')) {
                         return { x: r.left, y: r.top, width: r.width, height: r.height };
                     }
                 }
             }
 
-            for (const el of document.querySelectorAll('p, div, span')) {
-                const txt = (el.innerText || '').trim().toLowerCase();
-                if (txt.includes('verifies you are not a bot') && el.children.length === 0) {
+            // "İlerlemek için kutuyu işaretleyin." / "Check the box" başlığının hemen altındaki kutuyu hesapla
+            for (const el of allNodes) {
+                if (el.children.length > 2) continue;
+                const txt = norm((el.innerText || '').trim());
+                if (!txt || txt.length > 90) continue;
+                if (
+                    txt.includes('kutuyu isaretleyin') ||
+                    txt.includes('check the box') ||
+                    txt.includes('verifies you are not a bot') ||
+                    txt.includes('insan oldugunuzu dogrulayin')
+                ) {
                     const r = el.getBoundingClientRect();
-                    if (r.width > 120 && r.height > 10 && r.height < 120) {
-                        return { x: r.left, y: r.bottom + 24, width: 300, height: 65 };
+                    if (r.width > 100 && r.height > 10 && r.height < 90 && r.top >= 0 && r.top < 500) {
+                        const modal = el.closest('[role="dialog"], .cc-modal-component, .cc-modal-body, .modal-container-component') || el.parentElement;
+                        const mr = modal ? modal.getBoundingClientRect() : r;
+                        const w = 300;
+                        const x = mr.left + Math.max(12, (mr.width - w) / 2);
+                        return { x, y: r.bottom + 30, width: w, height: 65 };
                     }
                 }
             }
@@ -3839,19 +3944,20 @@ class BaseSiteAdapter:
         }
         """, default=None)
 
-    def click_turnstile(self, login_btn=None) -> bool:
-        if not self.is_cf_interstitial() and self.is_turnstile_solved():
-            return True
+    def click_turnstile(self, login_btn=None, allow_already_solved: bool = False) -> bool:
+        if not allow_already_solved and not self.is_cf_interstitial() and self.is_turnstile_solved():
+            if not self.has_turnstile_widget():
+                return True
         if not self.has_turnstile_widget():
             return False
 
         for attempt in range(4):
-            if not self.is_cf_interstitial() and self.is_turnstile_solved():
+            if not self.has_turnstile_widget():
                 return True
 
             box = self.find_turnstile_box()
             if box:
-                cx = box["x"] + random.uniform(24, 34)
+                cx = box["x"] + random.uniform(22, 34)
                 cy = box["y"] + (box["height"] / 2.0) + random.uniform(-3, 3)
             elif login_btn is not None:
                 try:
@@ -3863,9 +3969,10 @@ class BaseSiteAdapter:
                 cx = bb["x"] + random.uniform(26, 36)
                 cy = bb["y"] + bb["height"] + random.uniform(44, 52)
             else:
-                return False
+                time.sleep(1.2)
+                continue
 
-            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4)...")
+            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4 | x={cx:.0f}, y={cy:.0f})...")
             try:
                 self.mouse.click_at(cx, cy)
             except Exception:
@@ -3874,10 +3981,28 @@ class BaseSiteAdapter:
 
             for _ in range(9):
                 time.sleep(0.9)
-                if not self.is_cf_interstitial() and (self.is_turnstile_solved() or not self.has_turnstile_widget()):
+                if not self.is_cf_interstitial() and (not self.has_turnstile_widget() or self.is_turnstile_solved()):
+                    log("[+] Cloudflare doğrulama kutucuğu geçildi!")
+                    time.sleep(0.8)
                     return True
 
-        return (not self.is_cf_interstitial()) and self.is_turnstile_solved()
+        return (not self.is_cf_interstitial()) and (not self.has_turnstile_widget() or self.is_turnstile_solved())
+
+    def handle_turnstile_modal(self) -> bool:
+        """Oyun başlatırken açılan 'İlerlemek için kutuyu işaretleyin' / Cloudflare Turnstile pencerelerini çözer."""
+        if not self.has_turnstile_widget():
+            return False
+        DASHBOARD.update(status="Cloudflare doğrulaması geçiliyor...", status_tone="")
+        log("[*] Oyun içi Cloudflare doğrulama penceresi algılandı, kutucuk işaretleniyor...")
+        time.sleep(1.0)
+        solved = self.click_turnstile(allow_already_solved=True)
+        # Bazen iki doğrulama penceresi üst üste gelebilir; kalan varsa onu da çöz
+        if self.has_turnstile_widget():
+            time.sleep(1.2)
+            solved = self.click_turnstile(allow_already_solved=True) or solved
+        if solved:
+            DASHBOARD.update(status="Doğrulama geçildi, maç başlatılıyor...", status_tone="")
+        return True
 
     def pass_cf_if_needed(self):
         for attempt in range(6):
@@ -4483,6 +4608,12 @@ class ChessComAdapter(BaseSiteAdapter):
     def handle_blocking_modal(self) -> bool:
         if self.is_game_over():
             return False
+        # 1) Öncelik: Cloudflare Turnstile doğrulama penceresi ("İlerlemek için kutuyu işaretleyin.")
+        if self.handle_turnstile_modal():
+            time.sleep(1.2)
+            return True
+
+        # 2) Diğer onay/bilgi pencereleri
         for sel in [
             "[role='dialog'] button[class*='primary']",
             ".cc-modal-body button[class*='primary']",
@@ -4505,10 +4636,22 @@ class ChessComAdapter(BaseSiteAdapter):
 
     def wait_game_start(self, prev_game_url: str, timeout_sec: int = 60) -> bool:
         deadline = time.time() + timeout_sec
+        reclick_after_cf_count = 0
         while time.time() < deadline:
             cur = self.page.url
             if ("/game/live/" in cur or re.search(r"/game/\d+", cur)) and cur != prev_game_url and not self.is_game_over():
                 return True
+
+            # Eşleşme beklenirken Cloudflare doğrulama kutusu çıkarsa anında işaretle ve gerekirse Oyna'ya tekrar bas
+            if self.has_turnstile_widget():
+                self.handle_turnstile_modal()
+                time.sleep(1.5)
+                if not self.has_turnstile_widget() and self.find_green_sidebar_button_box() and reclick_after_cf_count < 2:
+                    reclick_after_cf_count += 1
+                    log("[*] Doğrulama sonrası 'Oyunu Başlatın' butonuna tekrar basılıyor...")
+                    self.click_start_play_button(timeout_sec=4.0)
+                    time.sleep(1.2)
+                continue
 
             if self.find_green_sidebar_button_box():
                 time.sleep(0.4)
@@ -4857,6 +5000,7 @@ class ChessComAdapter(BaseSiteAdapter):
         log("[*] Chess.com yeni maç başlatılıyor...")
         self.load_play_page_reliably("https://www.chess.com/play/online")
         time.sleep(1.5)
+        self.handle_turnstile_modal()
         dismiss_popups_and_banners(self.page, self.is_game_over)
 
         if not self.click_start_play_button(timeout_sec=10.0):
@@ -4879,10 +5023,15 @@ class ChessComAdapter(BaseSiteAdapter):
                 self.page.screenshot(path="debug_no_play_button.png")
                 raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
 
-        time.sleep(1.5)
-        if self.handle_blocking_modal():
-            time.sleep(1.5)
-            self.click_start_play_button(timeout_sec=4.0)
+        time.sleep(1.8)
+        for _ in range(2):
+            if self.handle_blocking_modal():
+                time.sleep(1.5)
+                if self.find_green_sidebar_button_box():
+                    self.click_start_play_button(timeout_sec=4.0)
+                    time.sleep(1.5)
+            else:
+                break
 
         log("[*] Rakip bekleniyor...")
         if not self.wait_game_start(prev_game_url, timeout_sec=60):
