@@ -11,6 +11,7 @@ import subprocess
 import threading
 import traceback
 import base64
+import gzip
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2207,17 +2208,25 @@ function initControlMenu() {
 }
 
 
+let lastStateRev = 0;
 async function poll() {
   try {
-    const res = await fetch("/state.json?t=" + Date.now(), { cache: "no-store" });
+    const res = await fetch(`/state.json?since=${lastStateRev}&t=${Date.now()}`, { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
-    render(data);
-    setTimeout(poll, 450);
+    if (data && data.unchanged) {
+      if (typeof data.rev === "number") lastStateRev = data.rev;
+      document.getElementById("dot").className = "dot live";
+    } else if (data) {
+      if (typeof data.rev === "number") lastStateRev = data.rev;
+      render(data);
+    }
+    setTimeout(poll, document.hidden ? 1800 : 750);
   } catch (e) {
+    lastStateRev = 0;
     document.getElementById("dot").className = "dot off";
     document.getElementById("statusText").textContent = "Bağlantı bekleniyor...";
-    setTimeout(poll, 1400);
+    setTimeout(poll, 1500);
   }
 }
 
@@ -2254,9 +2263,16 @@ class LiveDashboard:
         self._stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
         self.tunnel_proc: subprocess.Popen | None = None
+        self.backup_tunnel_proc: subprocess.Popen | None = None
         self.active_url: str = ""
+        self.backup_url: str = ""
+        self.state_rev: int = 1
+        self._cached_rev: int = -1
+        self._cached_json: bytes = b"{}"
+        self._cached_gzip: bytes = b""
         self._watchdog_thread: threading.Thread | None = None
         self.state = {
+            "rev": 1,
             "site": SITE,
             "game_mode": GAME_MODE,
             "friend_target": FRIEND_TARGET,
@@ -2397,6 +2413,8 @@ class LiveDashboard:
                 changes.append("Acil durdurma")
 
             self.state["config_version"] = int(self.state.get("config_version", 1)) + 1
+            self.state_rev += 1
+            self.state["rev"] = self.state_rev
             snapshot = dict(self.state)
             max_g = self.state["max_games"]
 
@@ -2415,10 +2433,19 @@ class LiveDashboard:
             logs.append(f"[{ts}] {msg}")
             if len(logs) > 30:
                 del logs[:-30]
+            self.state_rev += 1
+            self.state["rev"] = self.state_rev
 
     def update(self, **kwargs):
         with self.lock:
-            self.state.update(kwargs)
+            changed = False
+            for k, v in kwargs.items():
+                if self.state.get(k) != v:
+                    self.state[k] = v
+                    changed = True
+            if changed:
+                self.state_rev += 1
+                self.state["rev"] = self.state_rev
 
     def record_outcome(self, outcome: str):
         with self.lock:
@@ -2428,6 +2455,20 @@ class LiveDashboard:
                 self.state["losses"] += 1
             elif outcome == "Berabere":
                 self.state["draws"] += 1
+            self.state_rev += 1
+            self.state["rev"] = self.state_rev
+
+    def _get_state_bytes(self, want_gzip: bool = False) -> tuple[int, bytes, bool]:
+        with self.lock:
+            rev = self.state_rev
+            if rev != self._cached_rev:
+                raw = json.dumps(self.state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self._cached_json = raw
+                self._cached_gzip = gzip.compress(raw, compresslevel=5) if len(raw) > 256 else b""
+                self._cached_rev = rev
+            if want_gzip and self._cached_gzip:
+                return rev, self._cached_gzip, True
+            return rev, self._cached_json, False
 
     def _replay_moves_to_history(self, start_board: chess.Board, moves: list[chess.Move]) -> tuple[list[str], list[dict]]:
         tmp = start_board.copy(stack=False)
@@ -2530,6 +2571,8 @@ class LiveDashboard:
                 "castle": False,
                 "promo": False,
             }]
+            self.state_rev += 1
+            self.state["rev"] = self.state_rev
 
     def update_board(
         self,
@@ -2587,6 +2630,7 @@ class LiveDashboard:
     def _start_http_server(self):
         dash = self
         html_bytes = DASHBOARD_HTML.encode("utf-8")
+        html_gzip = gzip.compress(html_bytes, compresslevel=5)
 
         class ReusableThreadingHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
@@ -2598,14 +2642,14 @@ class LiveDashboard:
             def setup(self):
                 super().setup()
                 try:
-                    self.request.settimeout(10.0)
+                    self.request.settimeout(12.0)
                 except Exception:
                     pass
 
             def log_message(self, fmt, *args):
                 return
 
-            def _send(self, code: int, content_type: str, body: bytes):
+            def _send(self, code: int, content_type: str, body: bytes, is_gzip: bool = False):
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", content_type)
@@ -2614,6 +2658,9 @@ class LiveDashboard:
                     self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Panel-Token, X-Pinggy-No-Screen")
                     self.send_header("Access-Control-Max-Age", "86400")
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                    if is_gzip:
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Vary", "Accept-Encoding")
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -2630,18 +2677,33 @@ class LiveDashboard:
 
             def do_GET(self):
                 parsed = urlparse(self.path)
+                ae = (self.headers.get("Accept-Encoding") or "").lower()
+                want_gzip = "gzip" in ae
 
                 if parsed.path == "/health":
                     self._send(200, "text/plain", b"ok")
                     return
 
                 if parsed.path == "/state.json":
-                    with dash.lock:
-                        payload = json.dumps(dash.state, ensure_ascii=False).encode("utf-8")
-                    self._send(200, "application/json; charset=utf-8", payload)
+                    qs = parse_qs(parsed.query)
+                    since_raw = (qs.get("since") or [""])[0].strip()
+                    if since_raw.isdigit():
+                        since_val = int(since_raw)
+                        with dash.lock:
+                            cur_rev = dash.state_rev
+                        if since_val == cur_rev:
+                            tiny = f'{{"unchanged":true,"rev":{cur_rev}}}'.encode("utf-8")
+                            self._send(200, "application/json; charset=utf-8", tiny, is_gzip=False)
+                            return
+
+                    _, payload, is_gz = dash._get_state_bytes(want_gzip=want_gzip)
+                    self._send(200, "application/json; charset=utf-8", payload, is_gzip=is_gz)
                     return
 
-                self._send(200, "text/html; charset=utf-8", html_bytes)
+                if want_gzip:
+                    self._send(200, "text/html; charset=utf-8", html_gzip, is_gzip=True)
+                else:
+                    self._send(200, "text/html; charset=utf-8", html_bytes, is_gzip=False)
 
             def do_POST(self):
                 parsed = urlparse(self.path)
@@ -2717,9 +2779,7 @@ class LiveDashboard:
             time.sleep(1.5)
         return False
 
-    def _kill_tunnel_proc(self):
-        proc = self.tunnel_proc
-        self.tunnel_proc = None
+    def _terminate_proc(self, proc: subprocess.Popen | None):
         if proc is None:
             return
         try:
@@ -2730,6 +2790,14 @@ class LiveDashboard:
                 proc.kill()
             except Exception:
                 pass
+
+    def _kill_tunnel_proc(self):
+        p1 = self.tunnel_proc
+        p2 = self.backup_tunnel_proc
+        self.tunnel_proc = None
+        self.backup_tunnel_proc = None
+        self._terminate_proc(p1)
+        self._terminate_proc(p2)
 
     def _start_cloudflare_named_tunnel(self) -> str:
         if not CF_TUNNEL_TOKEN or not os.path.exists(CLOUDFLARED_PATH):
@@ -2772,10 +2840,7 @@ class LiveDashboard:
                 return CF_TUNNEL_URL
             return "CLOUDFLARE_NAMED_ACTIVE"
 
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+        self._terminate_proc(proc)
         print("[!] Cloudflare sabit tünel bağlanamadı, yedek tünele geçiliyor...", flush=True)
         return ""
 
@@ -2800,18 +2865,22 @@ class LiveDashboard:
             "-R", f"{clean_sub}:80:127.0.0.1:{self.port}",
             "serveo.net",
         ]
-        url = self._try_tunnel_cmd(
+        url, proc = self._try_tunnel_cmd_ex(
             cmd,
             "/tmp/serveo_panel.log",
             r"https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)",
             wait_sec=14,
             verify=True,
         )
-        if not url:
-            print("[!] Serveo sabit link yanıt vermedi, yedek tünele geçiliyor...", flush=True)
-        return url
+        if url:
+            self.tunnel_proc = proc
+            return url
+        print("[!] Serveo sabit link yanıt vermedi, yedek tünele geçiliyor...", flush=True)
+        return ""
 
-    def _try_tunnel_cmd(self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True) -> str:
+    def _try_tunnel_cmd_ex(
+        self, cmd: list[str], log_path: str, url_pattern: str, wait_sec: int, verify: bool = True
+    ) -> tuple[str, subprocess.Popen | None]:
         try:
             with open(log_path, "w", encoding="utf-8") as log_file:
                 proc = subprocess.Popen(
@@ -2821,7 +2890,7 @@ class LiveDashboard:
                     stderr=subprocess.STDOUT,
                 )
         except Exception:
-            return ""
+            return "", None
 
         url = ""
         for _ in range(wait_sec):
@@ -2841,36 +2910,36 @@ class LiveDashboard:
             time.sleep(1.0)
 
         if url:
-            self.tunnel_proc = proc
-            return url
+            return url, proc
 
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        return ""
+        self._terminate_proc(proc)
+        return "", None
 
-    def _open_best_tunnel(self) -> str:
-        """Mevcut en kararlı tüneli sırayla dener: Cloudflare Named -> Cloudflare Quick -> localhost.run -> Pinggy."""
+    def _open_best_tunnel(self) -> tuple[str, str]:
+        """Mobil operatör kesintilerine karşı ana (Cloudflare) + yedek (localhost.run) tüneli paralel açar."""
         self._kill_tunnel_proc()
 
         # 1) Öncelik: Cloudflare Sabit Tünel (kendi alan adınız varsa)
         url = self._start_cloudflare_named_tunnel()
         if url:
-            return url
+            return url, ""
 
         # 2) Öncelik: Serveo (yalnızca GitHub Pages sabit paneli tanımlı değilse)
         if not (PANEL_REPO and PANEL_PAT):
             url = self._start_serveo_static_tunnel()
             if url:
-                return url
+                return url, ""
 
-        # 3) Cloudflare Quick Tunnel (önce HTTP/2, olmazsa QUIC)
-        if os.path.exists(CLOUDFLARED_PATH):
+        # 3) Paralel başlat: Cloudflare Quick Tunnel + localhost.run (yedek)
+        results: dict[str, tuple[str, subprocess.Popen | None]] = {}
+
+        def _run_cf():
+            if not os.path.exists(CLOUDFLARED_PATH) or self._stop_event.is_set():
+                return
             for proto in ("http2", "quic"):
                 if self._stop_event.is_set():
-                    return ""
-                url = self._try_tunnel_cmd(
+                    return
+                u, p = self._try_tunnel_cmd_ex(
                     [
                         CLOUDFLARED_PATH, "tunnel",
                         "--protocol", proto,
@@ -2879,16 +2948,17 @@ class LiveDashboard:
                     ],
                     f"/tmp/cf_panel_{proto}.log",
                     r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
-                    wait_sec=16,
+                    wait_sec=14,
                     verify=True,
                 )
-                if url:
-                    return url
+                if u:
+                    results["cf"] = (u, p)
+                    return
 
-        # 4) Yedek: localhost.run
-        if not self._stop_event.is_set():
-            print("[*] Cloudflare tüneli yanıt vermedi, localhost.run deneniyor...", flush=True)
-            url = self._try_tunnel_cmd(
+        def _run_lhr():
+            if self._stop_event.is_set():
+                return
+            u, p = self._try_tunnel_cmd_ex(
                 [
                     "ssh", "-T",
                     "-o", "StrictHostKeyChecking=no",
@@ -2896,27 +2966,52 @@ class LiveDashboard:
                     "-o", "ServerAliveInterval=20",
                     "-o", "ServerAliveCountMax=3",
                     "-o", "ExitOnForwardFailure=yes",
+                    "-o", "ConnectTimeout=10",
                     "-R", f"80:127.0.0.1:{self.port}",
                     "nokey@localhost.run",
                 ],
                 "/tmp/lhr_panel.log",
                 r"https://[a-zA-Z0-9.-]+\.lhr\.life",
-                wait_sec=14,
+                wait_sec=13,
                 verify=True,
             )
-            if url:
-                return url
+            if u:
+                results["lhr"] = (u, p)
 
-        # 5) Yedek: Pinggy
-        if not self._stop_event.is_set():
-            print("[*] localhost.run yanıt vermedi, Pinggy deneniyor...", flush=True)
-            url = self._try_tunnel_cmd(
+        t_cf = threading.Thread(target=_run_cf, daemon=True)
+        t_lhr = threading.Thread(target=_run_lhr, daemon=True)
+        t_cf.start()
+        t_lhr.start()
+
+        # Her ikisinin de hazır olmasını bekle (toplamda en fazla ~18 sn)
+        t_cf.join(timeout=18.0)
+        t_lhr.join(timeout=4.0)
+
+        cf_res = results.get("cf")
+        lhr_res = results.get("lhr")
+
+        primary_url = ""
+        backup_url = ""
+
+        if cf_res and cf_res[0]:
+            primary_url, self.tunnel_proc = cf_res
+            if lhr_res and lhr_res[0]:
+                backup_url, self.backup_tunnel_proc = lhr_res
+        elif lhr_res and lhr_res[0]:
+            primary_url, self.tunnel_proc = lhr_res
+
+        # Hiçbiri açılmadıysa Pinggy dene
+        if not primary_url and not self._stop_event.is_set():
+            print("[*] Ana tüneller yanıt vermedi, Pinggy deneniyor...", flush=True)
+            u, p = self._try_tunnel_cmd_ex(
                 [
                     "ssh", "-T", "-p", "443",
                     "-o", "StrictHostKeyChecking=no",
                     "-o", "UserKnownHostsFile=/dev/null",
                     "-o", "ServerAliveInterval=20",
                     "-o", "ServerAliveCountMax=3",
+                    "-o", "ExitOnForwardFailure=yes",
+                    "-o", "ConnectTimeout=10",
                     "-R", f"0:127.0.0.1:{self.port}",
                     "a.pinggy.io",
                 ],
@@ -2925,10 +3020,14 @@ class LiveDashboard:
                 wait_sec=14,
                 verify=True,
             )
-            if url:
-                return url
+            if u:
+                primary_url, self.tunnel_proc = u, p
 
-        return ""
+        # Yeni alt alan adlarının mobil DNS'lerde yayılması için 2 sn nefes payı
+        if primary_url and not self._stop_event.is_set():
+            time.sleep(2.0)
+
+        return primary_url, backup_url
 
     def _tunnel_watchdog_loop(self):
         """Maç boyunca tüneli 15 saniyede bir denetler; koparsa yeni tünel açıp live.json'u günceller."""
@@ -2937,7 +3036,6 @@ class LiveDashboard:
             if self._stop_event.is_set():
                 break
 
-            # Yerel HTTP sunucusu herhangi bir nedenle durduysa yeniden başlat
             if not self._is_local_server_alive():
                 try:
                     self._start_http_server()
@@ -2948,6 +3046,10 @@ class LiveDashboard:
             with self._tunnel_lock:
                 proc = self.tunnel_proc
                 cur_url = self.active_url
+                b_proc = self.backup_tunnel_proc
+                if b_proc is not None and b_proc.poll() is not None:
+                    self.backup_tunnel_proc = None
+                    self.backup_url = ""
 
             proc_dead = (proc is None) or (proc.poll() is not None)
             if proc_dead:
@@ -2967,13 +3069,16 @@ class LiveDashboard:
                 print(f"[!] Yayın kesintisi algılandı ({reason}), yeni tünel açılıyor...", flush=True)
                 self.add_log(f"[!] Yayın kesildi ({reason}), yeni tünel açılıyor...")
                 with self._tunnel_lock:
-                    new_url = self._open_best_tunnel()
+                    new_url, new_backup = self._open_best_tunnel()
                     if new_url:
                         self.active_url = new_url
+                        self.backup_url = new_backup
                         if new_url != "CLOUDFLARE_NAMED_ACTIVE":
-                            pages_url = self._publish_to_github_pages(new_url, online=True)
+                            pages_url = self._publish_to_github_pages(new_url, online=True, backup_url=new_backup)
                             print("================================================================", flush=True)
                             print(f"YENI TUNEL ACILDI   : {self._format_public_link(new_url)}", flush=True)
+                            if new_backup:
+                                print(f"YEDEK TUNEL         : {self._format_public_link(new_backup)}", flush=True)
                             if pages_url:
                                 print(f"SABIT PANEL GUNCELLENDI: {self._format_public_link(pages_url)}", flush=True)
                             print("================================================================", flush=True)
@@ -2992,19 +3097,22 @@ class LiveDashboard:
             return
 
         with self._tunnel_lock:
-            url = self._open_best_tunnel()
+            url, backup_url = self._open_best_tunnel()
             self.active_url = url
+            self.backup_url = backup_url
 
         if url == "CLOUDFLARE_NAMED_ACTIVE":
             print("================================================================", flush=True)
             print("SABIT CLOUDFLARE TUNELI AKTIF", flush=True)
             print("================================================================", flush=True)
         elif url:
-            pages_url = self._publish_to_github_pages(url, online=True)
+            pages_url = self._publish_to_github_pages(url, online=True, backup_url=backup_url)
             print("================================================================", flush=True)
             if pages_url:
                 print(f"SABIT CANLI PANEL   : {self._format_public_link(pages_url)}", flush=True)
             print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
+            if backup_url:
+                print(f"YEDEK TUNEL LINKI   : {self._format_public_link(backup_url)}", flush=True)
             if self._ephemeral_control_token and self.control_token:
                 print(f"GECICI KONTROL SIFRESI: {self.control_token} (Kalici sifre icin PANEL_TOKEN secret ekleyin)", flush=True)
             elif self.control_token:
@@ -3015,11 +3123,10 @@ class LiveDashboard:
         else:
             print("[!] Canlı panel linki oluşturulamadı, arka planda tekrar denenecek...", flush=True)
 
-        # Otomatik tünel kurtarma (watchdog) iş parçacığını başlat
         self._watchdog_thread = threading.Thread(target=self._tunnel_watchdog_loop, daemon=True)
         self._watchdog_thread.start()
 
-    def _publish_to_github_pages(self, tunnel_url: str, online: bool = True) -> str:
+    def _publish_to_github_pages(self, tunnel_url: str, online: bool = True, backup_url: str = "") -> str:
         """Aktif tünel adresini sabit GitHub Pages deposundaki live.json dosyasına yazar."""
         if not PANEL_REPO or not PANEL_PAT or "/" not in PANEL_REPO:
             return ""
@@ -3050,9 +3157,14 @@ class LiveDashboard:
 
         with self.lock:
             last_res = dict(self.state["last_result"]) if isinstance(self.state.get("last_result"), dict) else None
+        clean_main = tunnel_url.rstrip("/") if (online and tunnel_url) else ""
+        clean_backup = backup_url.rstrip("/") if (online and backup_url) else ""
+        urls_list = [u for u in (clean_main, clean_backup) if u]
         payload_data = {
             "online": online,
-            "url": tunnel_url.rstrip("/") if online else "",
+            "url": clean_main,
+            "backup_url": clean_backup,
+            "urls": urls_list,
             "site": SITE,
             "requires_token": False,
             "controls_require_password": bool(self.control_token),
@@ -3097,12 +3209,13 @@ class LiveDashboard:
             return
         with self._tunnel_lock:
             url = self.active_url
+            b_url = self.backup_url
         if not url or url == "CLOUDFLARE_NAMED_ACTIVE":
             return
 
         def _worker():
             try:
-                self._publish_to_github_pages(url, online=True)
+                self._publish_to_github_pages(url, online=True, backup_url=b_url)
             except Exception:
                 pass
 
@@ -3118,6 +3231,7 @@ class LiveDashboard:
         with self._tunnel_lock:
             self._kill_tunnel_proc()
             self.active_url = ""
+            self.backup_url = ""
         if self.server is not None:
             try:
                 self.server.shutdown()
