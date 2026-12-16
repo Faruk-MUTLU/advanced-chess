@@ -245,6 +245,14 @@ jobs:
             session_cookies_lichess.json
           key: chess-sessions-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Bot zafer ekran görüntülerini kaydet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-zafer-ss
+          path: wins/*.png
+          if-no-files-found: ignore
+
       - name: Ekran görüntülerini kaydet
         if: always()
         uses: actions/upload-artifact@v4
