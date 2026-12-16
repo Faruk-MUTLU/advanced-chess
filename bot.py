@@ -2261,6 +2261,7 @@ class LiveDashboard:
             self._ephemeral_control_token = True
 
         self.lock = threading.Lock()
+        self._rev_cond = threading.Condition(self.lock)
         self._tunnel_lock = threading.Lock()
         self._stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
@@ -2293,6 +2294,7 @@ class LiveDashboard:
             "paused": False,
             "stop_requested": False,
             "controls_require_password": bool(self.control_token),
+            "fcm_enabled": bool(FCM_SERVICE_ACCOUNT_JSON),
             "config_version": 1,
             "game_url": "",
             "fen": chess.STARTING_FEN,
@@ -2417,6 +2419,7 @@ class LiveDashboard:
             self.state["config_version"] = int(self.state.get("config_version", 1)) + 1
             self.state_rev += 1
             self.state["rev"] = self.state_rev
+            self._rev_cond.notify_all()
             snapshot = dict(self.state)
             max_g = self.state["max_games"]
 
@@ -2437,6 +2440,7 @@ class LiveDashboard:
                 del logs[:-30]
             self.state_rev += 1
             self.state["rev"] = self.state_rev
+            self._rev_cond.notify_all()
 
     def update(self, **kwargs):
         with self.lock:
@@ -2448,6 +2452,7 @@ class LiveDashboard:
             if changed:
                 self.state_rev += 1
                 self.state["rev"] = self.state_rev
+                self._rev_cond.notify_all()
 
     def record_outcome(self, outcome: str):
         with self.lock:
@@ -2459,6 +2464,18 @@ class LiveDashboard:
                 self.state["draws"] += 1
             self.state_rev += 1
             self.state["rev"] = self.state_rev
+            self._rev_cond.notify_all()
+
+    def wait_for_change(self, since_rev: int, timeout_sec: float = 3.0) -> int:
+        timeout_sec = max(0.0, min(6.0, float(timeout_sec)))
+        deadline = time.monotonic() + timeout_sec
+        with self._rev_cond:
+            while self.state_rev == since_rev and not self._stop_event.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._rev_cond.wait(timeout=min(rem, 0.5))
+            return self.state_rev
 
     def _get_state_bytes(self, want_gzip: bool = False) -> tuple[int, bytes, bool]:
         with self.lock:
@@ -2575,6 +2592,7 @@ class LiveDashboard:
             }]
             self.state_rev += 1
             self.state["rev"] = self.state_rev
+            self._rev_cond.notify_all()
 
     def update_board(
         self,
@@ -2689,10 +2707,19 @@ class LiveDashboard:
                 if parsed.path == "/state.json":
                     qs = parse_qs(parsed.query)
                     since_raw = (qs.get("since") or [""])[0].strip()
+                    wait_raw = (qs.get("wait") or [""])[0].strip()
+                    wait_sec = 0.0
+                    if wait_raw:
+                        try:
+                            wait_sec = max(0.0, min(5.0, float(wait_raw)))
+                        except ValueError:
+                            wait_sec = 0.0
                     if since_raw.isdigit():
                         since_val = int(since_raw)
                         with dash.lock:
                             cur_rev = dash.state_rev
+                        if since_val == cur_rev and wait_sec > 0.0:
+                            cur_rev = dash.wait_for_change(since_val, wait_sec)
                         if since_val == cur_rev:
                             tiny = f'{{"unchanged":true,"rev":{cur_rev}}}'.encode("utf-8")
                             self._send(200, "application/json; charset=utf-8", tiny, is_gzip=False)
@@ -3170,6 +3197,7 @@ class LiveDashboard:
             "site": SITE,
             "requires_token": False,
             "controls_require_password": bool(self.control_token),
+            "fcm_enabled": FCM.enabled,
             "updated_at": int(time.time()),
         }
         if last_res:
@@ -3225,6 +3253,8 @@ class LiveDashboard:
 
     def stop(self):
         self._stop_event.set()
+        with self._rev_cond:
+            self._rev_cond.notify_all()
         if PANEL_REPO and PANEL_PAT:
             try:
                 self._publish_to_github_pages("", online=False)
@@ -3451,6 +3481,7 @@ class FcmNotifier:
 
 
 FCM = FcmNotifier(FCM_SERVICE_ACCOUNT_JSON, FCM_TOPIC)
+DASHBOARD.update(fcm_enabled=FCM.enabled)
 
 
 
@@ -7213,10 +7244,13 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 if DASHBOARD.is_stop_requested() or DASHBOARD.is_paused():
                     stopped_or_paused = True
                     break
+                if (time.time() - last_clock_sync) >= 1.0:
+                    last_clock_sync = time.time()
+                    update_clocks_and_zero_tracker()
                 aborted_mid_think = detect_any_game_over()
                 if aborted_mid_think:
                     break
-                time.sleep(min(0.35, max(0.05, target_delay - (time.time() - t0))))
+                time.sleep(min(0.25, max(0.05, target_delay - (time.time() - t0))))
 
             if aborted_mid_think:
                 finish_game(aborted_mid_think)
@@ -7262,8 +7296,8 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             consecutive_move_failures = 0
 
             prev_fen = board.fen()
-            for _ in range(7):
-                time.sleep(0.2)
+            for _ in range(12):
+                time.sleep(0.10)
                 ok_after, _ = sync_live_state()
                 if ok_after and board.fen() != prev_fen:
                     break
@@ -7287,7 +7321,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                     adapter.mouse.idle_drift(adapter.get_board_box())
                 except Exception:
                     pass
-            time.sleep(0.3)
+            time.sleep(0.14)
 
 
 def build_adapter(context, page, mouse: HumanMouse) -> BaseSiteAdapter:
