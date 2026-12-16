@@ -2339,6 +2339,7 @@ class LiveDashboard:
             "game_over_tone": "",
             "game_over_id": 0,
             "last_result": None,
+            "latest_win_ss": None,
             "eval_white_pct": 50.0,
             "eval_text": "0.0",
             "my_name": "",
@@ -2705,6 +2706,22 @@ class LiveDashboard:
 
                 if parsed.path == "/health":
                     self._send(200, "text/plain", b"ok")
+                    return
+
+                if parsed.path.startswith("/wins/"):
+                    fname = parsed.path[len("/wins/"):].strip("/")
+                    if re.match(r"^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg)$", fname):
+                        fpath = os.path.join("wins", fname)
+                        if os.path.isfile(fpath):
+                            try:
+                                with open(fpath, "rb") as img_f:
+                                    img_bytes = img_f.read()
+                                ctype = "image/jpeg" if fname.lower().endswith((".jpg", ".jpeg")) else "image/png"
+                                self._send(200, ctype, img_bytes, is_gzip=False)
+                                return
+                            except Exception:
+                                pass
+                    self._send(404, "text/plain", b"Not found")
                     return
 
                 if parsed.path == "/state.json":
@@ -3225,6 +3242,136 @@ class LiveDashboard:
         if repo_name.lower() == f"{owner.lower()}.github.io":
             return f"https://{owner}.github.io"
         return f"https://{owner}.github.io/{repo_name}"
+
+    def publish_win_screenshot(self, local_path: str, meta: dict) -> dict:
+        """Bot zafer ekran görüntüsünü yerel /wins/ yolundan sunar ve PANEL_REPO (GitHub Pages) galerisine yükler."""
+        fname = os.path.basename(local_path)
+        entry = {
+            "id": f"win_{int(time.time())}_{secrets.token_hex(2)}",
+            "filename": fname,
+            "path": f"wins/{fname}",
+            "local_url": f"/wins/{fname}",
+            "pages_url": f"./wins/{fname}",
+            "raw_url": "",
+            "github_url": "",
+            "bot_name": str(meta.get("bot_name") or "Chess.com Bot"),
+            "bot_rating": str(meta.get("bot_rating") or ""),
+            "my_name": str(meta.get("my_name") or ""),
+            "reason": str(meta.get("reason") or "Şah mat"),
+            "score": str(meta.get("score") or "1 - 0"),
+            "moves": int(meta.get("moves") or 0),
+            "accuracy": str(meta.get("accuracy") or ""),
+            "site": str(meta.get("site") or "Chess.com"),
+            "game_url": str(meta.get("game_url") or ""),
+            "finished_at": int(meta.get("finished_at") or time.time()),
+        }
+
+        if not os.path.isfile(local_path):
+            return entry
+
+        # Önce canlı panelde yerel tünel üzerinden anında görünür yap
+        self.update(latest_win_ss=entry)
+
+        if not PANEL_REPO or not PANEL_PAT or "/" not in PANEL_REPO:
+            return entry
+
+        clean_repo = PANEL_REPO.strip().strip("/")
+        owner, repo_name = clean_repo.split("/", 1)
+        headers = {
+            "Authorization": f"Bearer {PANEL_PAT}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "chess-bot-panel-updater",
+            "Content-Type": "application/json",
+        }
+
+        # 1) PNG dosyasını PANEL_REPO/wins/<fname> konumuna yükle
+        try:
+            with open(local_path, "rb") as f:
+                img_b64 = base64.b64encode(f.read()).decode("ascii")
+
+            img_api = f"https://api.github.com/repos/{owner}/{repo_name}/contents/wins/{fname}"
+            img_body = {
+                "message": f"chore: bot zafer ekran görüntüsü ({entry['bot_name']})",
+                "content": img_b64,
+                "branch": PANEL_BRANCH,
+            }
+            req_img = urllib.request.Request(
+                img_api,
+                data=json.dumps(img_body).encode("utf-8"),
+                headers=headers,
+                method="PUT",
+            )
+            with urllib.request.urlopen(req_img, timeout=25) as resp:
+                if resp.status not in (200, 201):
+                    print(f"[!] Zafer SS GitHub'a yüklenemedi (HTTP {resp.status}).", flush=True)
+                    return entry
+
+            entry["raw_url"] = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{PANEL_BRANCH}/wins/{fname}"
+            entry["github_url"] = f"https://github.com/{owner}/{repo_name}/blob/{PANEL_BRANCH}/wins/{fname}"
+            self.update(latest_win_ss=entry)
+        except Exception as e:
+            print(f"[!] Zafer SS GitHub yükleme hatası: {e}", flush=True)
+            return entry
+
+        # 2) wins.json galeri indeksini güncelle
+        wins_api = f"https://api.github.com/repos/{owner}/{repo_name}/contents/wins.json"
+        existing_items = []
+        wins_sha = None
+        try:
+            req_get = urllib.request.Request(f"{wins_api}?ref={PANEL_BRANCH}", headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=12) as resp:
+                existing = json.loads(resp.read().decode("utf-8"))
+                wins_sha = existing.get("sha")
+                raw_content = existing.get("content") or ""
+                if raw_content:
+                    decoded = base64.b64decode(raw_content).decode("utf-8")
+                    parsed = json.loads(decoded)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                        existing_items = parsed["items"]
+                    elif isinstance(parsed, list):
+                        existing_items = parsed
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                print(f"[!] wins.json okunamadı (HTTP {he.code}).", flush=True)
+        except Exception as e:
+            print(f"[!] wins.json okuma hatası: {e}", flush=True)
+
+        clean_items = [x for x in existing_items if isinstance(x, dict) and x.get("filename") != fname]
+        # Galeri indeksinde local_url geçici olduğu için kalıcı alanları sakla
+        persist_entry = {k: v for k, v in entry.items() if k != "local_url"}
+        clean_items.insert(0, persist_entry)
+        clean_items = clean_items[:50]
+
+        wins_payload = {
+            "updated_at": int(time.time()),
+            "items": clean_items,
+        }
+        wins_b64 = base64.b64encode(
+            (json.dumps(wins_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        ).decode("ascii")
+        wins_body = {
+            "message": f"chore: zafer galerisini güncelle ({entry['bot_name']})",
+            "content": wins_b64,
+            "branch": PANEL_BRANCH,
+        }
+        if wins_sha:
+            wins_body["sha"] = wins_sha
+
+        try:
+            req_put = urllib.request.Request(
+                wins_api,
+                data=json.dumps(wins_body).encode("utf-8"),
+                headers=headers,
+                method="PUT",
+            )
+            with urllib.request.urlopen(req_put, timeout=15) as resp:
+                if resp.status in (200, 201):
+                    print(f"[+] Bot zafer SS galeriye kaydedildi: {entry['raw_url']}", flush=True)
+                    self.add_log(f"[+] Zafer SS galeriye kaydedildi ({entry['bot_name']}).")
+        except Exception as e:
+            print(f"[!] wins.json güncellenemedi: {e}", flush=True)
+
+        return entry
 
     def publish_live_state_async(self):
         """Maç bittiğinde live.json içine son maç sonucunu arka planda yazar."""
@@ -4410,23 +4557,83 @@ class ChessComAdapter(BaseSiteAdapter):
     def find_green_sidebar_button_box(self) -> dict | None:
         return safe_evaluate(self.page, """
         () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
             const board = document.querySelector('wc-chess-board, chess-board');
             const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
-            const buttons = Array.from(document.querySelectorAll('button'));
-            for (const b of buttons) {
-                if (b.disabled) continue;
-                const r = b.getBoundingClientRect();
-                if (r.width < 140 || r.height < 36 || r.left < minLeft) continue;
-                const bg = getComputedStyle(b).backgroundColor || '';
-                const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+
+            const isGreenBg = (el) => {
+                if (!el) return false;
+                const st = getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.25) return false;
+                const bg = st.backgroundColor || '';
+                // Hem klasik rgb(R, G, B) hem CSS Color 4 rgb(R G B) desteği
+                const m = bg.match(/rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)/i);
                 if (m) {
-                    const R = parseInt(m[1], 10);
-                    const G = parseInt(m[2], 10);
-                    const B = parseInt(m[3], 10);
-                    if (G > R + 15 && G > B + 20 && G >= 110) {
-                        return { x: r.left, y: r.top, width: r.width, height: r.height, text: (b.innerText || '').trim() };
+                    const R = parseFloat(m[1]);
+                    const G = parseFloat(m[2]);
+                    const B = parseFloat(m[3]);
+                    if (G > R + 15 && G > B + 20 && G >= 105) return true;
+                }
+                const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                if (cls.includes('cc-button-primary') || cls.includes('ui_v5-button-primary')) return true;
+                return false;
+            };
+
+            // Shadow DOM dahil tüm etkileşimli buton adaylarını topla
+            const allButtons = [];
+            const walk = (root) => {
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    const tag = (n.tagName || '').toLowerCase();
+                    if (tag === 'button' || tag === 'a' || n.getAttribute('role') === 'button') {
+                        allButtons.push(n);
+                    }
+                    if (n.shadowRoot) {
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }
+            };
+            walk(document.body);
+
+            let best = null;
+            for (const b of allButtons) {
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                const r = b.getBoundingClientRect();
+                if (r.width < 120 || r.height < 34 || r.left < minLeft) continue;
+                if (r.bottom <= 0 || r.top > window.innerHeight + 20) continue;
+
+                const txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+                const tNorm = norm(txt);
+                if (tNorm.includes('secenek') || tNorm.includes('option') || tNorm.includes('botlarla oyna') || tNorm.includes('play bots')) {
+                    continue;
+                }
+
+                let green = isGreenBg(b);
+                if (!green && b.firstElementChild) {
+                    green = isGreenBg(b.firstElementChild);
+                }
+                if (!green) {
+                    const cls = (typeof b.className === 'string' ? b.className : '').toLowerCase();
+                    if (
+                        (tNorm === 'oyna' || tNorm === 'play' || tNorm === 'oyunu baslatin' || tNorm === 'start game' || tNorm === 'choose' || tNorm === 'sec') &&
+                        (cls.includes('primary') || cls.includes('play') || r.width >= 200)
+                    ) {
+                        green = true;
                     }
                 }
+                if (!green) continue;
+
+                const score = r.width + (r.top * 0.25) + ((tNorm === 'oyna' || tNorm === 'play' || tNorm === 'oyunu baslatin' || tNorm === 'start game') ? 500 : 0);
+                if (!best || score > best.score) {
+                    best = { x: r.left, y: r.top, width: r.width, height: r.height, text: txt, score };
+                }
+            }
+            if (best) {
+                return { x: best.x, y: best.y, width: best.width, height: best.height, text: best.text };
             }
             return null;
         }
@@ -5174,20 +5381,20 @@ class ChessComAdapter(BaseSiteAdapter):
         return False
 
     def _configure_chesscom_computer_options(self, bot_color: str = "random"):
-        """Chess.com /play/computer 2 adımlı 'Choose/Seç' -> renk & Challenge modu ayarlarını yapar."""
-        # 1) Eğer yeşil buton 'Choose' / 'Seç' ise önce ona tıkla ki renk/mod ekranı açılsın
+        """Chess.com /play/computer renk ([Beyaz][?][Siyah]) ve varsa 2 adımlı Choose/Challenge ayarlarını yapar."""
+        # 1) Eğer yeşil buton 'Choose' / 'Seç' (ama Seçenekler DEĞİL!) ise önce ona tıkla
         gbox = self.find_green_sidebar_button_box()
         if gbox:
-            gtxt = normalize_tr(gbox.get("text", ""))
-            if any(k in gtxt for k in ("choose", "sec", "seç", "select")) and not any(k in gtxt for k in ("play", "oyna", "start", "baslat", "başlat")):
+            gtxt = normalize_tr(gbox.get("text", "")).strip()
+            if gtxt in ("choose", "sec", "seç", "select"):
                 log(f"[*] Bot onay butonuna tıklanıyor: '{gbox.get('text', '')}'")
                 tx = gbox["x"] + gbox["width"] * random.uniform(0.32, 0.68)
                 ty = gbox["y"] + gbox["height"] * random.uniform(0.32, 0.68)
                 self.mouse.click_at(tx, ty)
                 time.sleep(1.1)
 
-        # 2) Mümkünse 'Challenge / Meydan Okuma' modunu seç (koç pop-up'larını azaltır) ve istenen rengi seç
-        safe_evaluate(self.page, f"""
+        # 2) Renk seçimi ([Beyaz Şah] [?] [Siyah Şah] satırı + aria-label/data-cy yedeği) ve varsa Challenge modu
+        picked_color = safe_evaluate(self.page, f"""
         () => {{
             const wantColor = {json.dumps(bot_color)};
             const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
@@ -5196,11 +5403,35 @@ class ChessComAdapter(BaseSiteAdapter):
                 const r = el.getBoundingClientRect();
                 return r.width > 14 && r.height > 14;
             }};
-            const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar, .computer-game-component') || document.body;
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
 
-            // Challenge / Meydan Okuma modu
-            for (const el of sidebar.querySelectorAll('button, [role="button"], [class*="mode-item"], [class*="challenge-option"]')) {{
-                if (!vis(el)) continue;
+            const allEls = [];
+            const walk = (root) => {{
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {{
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    allEls.push(n);
+                    if (n.shadowRoot) {{
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }}
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }}
+            }};
+            walk(document.body);
+
+            const rightButtons = allEls.filter(el => {{
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag !== 'button' && el.getAttribute('role') !== 'button') return false;
+                if (!vis(el) || el.disabled) return false;
+                const r = el.getBoundingClientRect();
+                return r.left >= minLeft;
+            }});
+
+            // Challenge / Meydan Okuma modu açıksa seç
+            for (const el of rightButtons) {{
                 const t = norm(el.innerText || el.getAttribute('aria-label') || '');
                 if (t === 'challenge' || t === 'meydan okuma' || t.startsWith('challenge\\n') || t.startsWith('meydan okuma\\n')) {{
                     try {{ el.click(); }} catch (e) {{}}
@@ -5208,47 +5439,328 @@ class ChessComAdapter(BaseSiteAdapter):
                 }}
             }}
 
-            // Renk seçimi (white / black)
-            if (wantColor === 'white' || wantColor === 'black') {{
-                const keywords = wantColor === 'white'
-                    ? ['white', 'beyaz']
-                    : ['black', 'siyah'];
-                const colorSels = [
-                    `[data-cy*="color-${{wantColor}}"]`,
-                    `[data-cy*="${{wantColor}}-color"]`,
-                    `.select-playing-as button`,
-                    `[class*="color-selector"] button`,
-                    `[class*="playing-as"] button`,
-                    `button[aria-label]`,
-                    `button[title]`
-                ];
-                for (const sel of colorSels) {{
-                    for (const btn of sidebar.querySelectorAll(sel)) {{
-                        if (!vis(btn) || btn.disabled) continue;
-                        const meta = norm(
-                            (btn.getAttribute('aria-label') || '') + ' ' +
-                            (btn.getAttribute('title') || '') + ' ' +
-                            (btn.getAttribute('data-cy') || '') + ' ' +
-                            (btn.className || '') + ' ' +
-                            (btn.innerText || '')
-                        );
-                        if (keywords.some(k => meta.includes(k)) && !meta.includes('random') && !meta.includes('rastgele')) {{
-                            btn.click();
-                            return true;
-                        }}
-                    }}
+            // Renk seçimi: 1) Doğrudan aria-label / title / data-cy ile
+            const targetKeywords = wantColor === 'white'
+                ? ['white', 'beyaz']
+                : (wantColor === 'black' ? ['black', 'siyah'] : ['random', 'rastgele']);
+
+            for (const btn of rightButtons) {{
+                const r = btn.getBoundingClientRect();
+                if (r.width > 120 || r.height > 80) continue; // Büyük Oyna / Seçenekler butonlarını atla
+                const meta = norm(
+                    (btn.getAttribute('aria-label') || '') + ' ' +
+                    (btn.getAttribute('title') || '') + ' ' +
+                    (btn.getAttribute('data-cy') || '') + ' ' +
+                    (typeof btn.className === 'string' ? btn.className : '') + ' ' +
+                    (btn.innerText || '')
+                );
+                if (targetKeywords.some(k => meta.includes(k))) {{
+                    if (wantColor !== 'random' && (meta.includes('random') || meta.includes('rastgele'))) continue;
+                    btn.click();
+                    return 'meta:' + wantColor;
                 }}
             }}
-            return false;
+
+            // Renk seçimi: 2) 'Seçenekler / Options' butonunun hemen sağındaki 3'lü kare ikon grubu ([Beyaz][?][Siyah])
+            const optBtn = rightButtons.find(b => {{
+                const t = norm(b.innerText || '');
+                return t.includes('secenek') || t.includes('option');
+            }});
+            if (optBtn) {{
+                const or = optBtn.getBoundingClientRect();
+                const rowSiblings = rightButtons.filter(b => {{
+                    if (b === optBtn) return false;
+                    const r = b.getBoundingClientRect();
+                    return r.left >= or.right - 6 && Math.abs((r.top + r.height / 2) - (or.top + or.height / 2)) < 24 && r.width >= 20 && r.width <= 68;
+                }}).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+
+                if (rowSiblings.length === 3) {{
+                    const idx = wantColor === 'white' ? 0 : (wantColor === 'black' ? 2 : 1);
+                    rowSiblings[idx].click();
+                    return 'row3:' + wantColor;
+                }}
+            }}
+            return '';
         }}
-        """, default=False)
+        """, default="")
+        if picked_color:
+            log(f"[*] Bot maçı renk seçimi uygulandı: {picked_color}")
         time.sleep(0.5)
+
+    def _is_computer_game_active(self, start_pieces: dict[int, str] | None = None) -> bool:
+        """Chess.com /play/computer maçının gerçekten başladığını doğrular."""
+        # 1) Eğer tahtada taşlar başlangıç konumundan değiştiyse (örn. Siyahız ve bot 1. hamleyi oynadı)
+        if start_pieces:
+            cur_pieces = self.get_pieces()
+            if cur_pieces and cur_pieces != start_pieces:
+                return True
+
+        return bool(safe_evaluate(self.page, """
+        () => {
+            if (document.querySelector('.game-over-modal-content, .game-over-header-component')) return false;
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 12 && r.height > 12;
+            };
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
+
+            const allEls = [];
+            const walk = (root) => {
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    allEls.push(n);
+                    if (n.shadowRoot) {
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }
+            };
+            walk(document.body);
+
+            // Hâlâ büyük yeşil Oyna / Play / Choose butonu görünüyorsa maç başlamamıştır
+            for (const el of allEls) {
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag !== 'button' && tag !== 'a' && el.getAttribute('role') !== 'button') continue;
+                if (!vis(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.left < minLeft || r.width < 120 || r.height < 34) continue;
+                const t = norm(el.innerText || el.textContent || '');
+                if (t === 'oyna' || t === 'play' || t === 'oyunu baslatin' || t === 'start game' || t === 'choose' || t === 'sec') {
+                    return false;
+                }
+            }
+
+            // Oyun içi kontrollerden biri göründüyse maç başlamıştır
+            const liveSels = [
+                '.resign-button-component',
+                '[data-cy="resign-button"]',
+                'button[aria-label*="Resign" i]',
+                'button[aria-label*="Terk" i]',
+                '[data-cy="new-game-button"]',
+                '.new-game-button-component',
+                '.takeback-button-component',
+                '.hint-button-component',
+                '[data-cy="hint-button"]',
+                '.game-controls-controller-component',
+                '.computer-move-list',
+                'wc-simple-move-list',
+                '.vertical-move-list',
+                'wc-vertical-move-list'
+            ];
+            for (const s of liveSels) {
+                const el = document.querySelector(s);
+                if (vis(el)) return true;
+            }
+
+            // Yan paneldeki oyun içi buton metinleri
+            for (const el of allEls) {
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag !== 'button' && el.getAttribute('role') !== 'button') continue;
+                if (!vis(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.left < minLeft) continue;
+                const t = norm(el.innerText || el.getAttribute('aria-label') || '');
+                if (
+                    t === 'resign' || t === 'terk et' || t === 'pes et' ||
+                    t === 'hint' || t === 'ipucu' || t === 'retry' || t === 'geri al' ||
+                    t === 'takeback' || t === 'new' || t === 'yeni' || t === 'yeni oyun' || t === 'new game'
+                ) {
+                    return true;
+                }
+            }
+
+            // Bot seçim ızgarası ve Seçenekler kaybolduysa ama tahta hâlâ görünürse maç açılmıştır
+            const stillHasOptions = allEls.some(el => {
+                if (!vis(el)) return false;
+                const r = el.getBoundingClientRect();
+                if (r.left < minLeft) return false;
+                const t = norm(el.innerText || '');
+                return t === 'secenekler' || t === 'options';
+            });
+            return !stillHasOptions && !!(board && vis(board));
+        }
+        """, default=False))
+
+    def _click_computer_play_button(self, attempt: int = 1) -> str:
+        """Chess.com /play/computer 'Oyna' / 'Play' butonunu 3 kademeli yöntemle (fare, Playwright, JS) kesin tıklar."""
+        # Kademe 1: Konum tespiti + insansı fare tıklaması
+        if attempt in (1, 4):
+            gbox = self.find_green_sidebar_button_box()
+            if gbox:
+                gtxt = normalize_tr(gbox.get("text", "")).strip()
+                if gtxt not in ("secenekler", "options"):
+                    if gbox["y"] + gbox["height"] > 780:
+                        safe_evaluate(self.page, "() => window.scrollBy(0, 120)", default=None)
+                        time.sleep(0.3)
+                        gbox = self.find_green_sidebar_button_box() or gbox
+                    tx = gbox["x"] + gbox["width"] * random.uniform(0.35, 0.65)
+                    ty = gbox["y"] + gbox["height"] * random.uniform(0.35, 0.65)
+                    log(f"[*] Bot başlatma (fare #{attempt}): '{gbox.get('text', '')}' ({tx:.0f}, {ty:.0f})")
+                    self.mouse.click_at(tx, ty)
+                    return f"mouse:{gbox.get('text', '')}"
+
+        # Kademe 2: Playwright yerel locator tıklaması (Shadow DOM'u otomatik deler ve gerçek olay yollar)
+        if attempt in (1, 2, 5):
+            board_box = self.get_board_box()
+            min_left = (board_box["x"] + board_box["width"] - 30) if board_box else 450
+            pw_candidates = [
+                self.page.get_by_role("button", name=re.compile(r"^\s*(oyna|play|oyunu başlatın|start game|choose|seç)\s*$", re.I)),
+                self.page.locator("button[data-cy='bot-selection-play'], button[data-cy*='play-bot'], .selection-menu-footer button, .bot-selection-cta button"),
+                self.page.locator("button.cc-button-primary, button.ui_v5-button-primary"),
+            ]
+            for group in pw_candidates:
+                try:
+                    cnt = group.count()
+                    for idx in range(min(cnt, 8)):
+                        loc = group.nth(idx)
+                        if not loc.is_visible(timeout=200):
+                            continue
+                        bb = loc.bounding_box()
+                        if not bb or bb["x"] < min_left or bb["width"] < 120 or bb["height"] < 34:
+                            continue
+                        txt = (loc.inner_text(timeout=400) or "").strip()
+                        if normalize_tr(txt) in ("secenekler", "options"):
+                            continue
+                        log(f"[*] Bot başlatma (Playwright #{attempt}): '{txt}'")
+                        loc.scroll_into_view_if_needed(timeout=1500)
+                        loc.click(timeout=3000)
+                        return f"pw:{txt}"
+                except Exception:
+                    pass
+
+        # Kademe 3: Shadow DOM dahil doğrudan JS PointerEvent + MouseEvent + click()
+        js_clicked = safe_evaluate(self.page, """
+        () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
+            const allButtons = [];
+            const walk = (root) => {
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    const tag = (n.tagName || '').toLowerCase();
+                    if (tag === 'button' || tag === 'a' || n.getAttribute('role') === 'button') allButtons.push(n);
+                    if (n.shadowRoot) {
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }
+            };
+            walk(document.body);
+
+            let target = null;
+            for (const b of allButtons) {
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                const r = b.getBoundingClientRect();
+                if (r.width < 120 || r.height < 34 || r.left < minLeft) continue;
+                const t = norm(b.innerText || b.textContent || '');
+                if (t === 'oyna' || t === 'play' || t === 'oyunu baslatin' || t === 'start game' || t === 'choose' || t === 'sec') {
+                    target = b;
+                    break;
+                }
+            }
+            if (!target) return '';
+
+            try { target.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+            const r = target.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            try { target.focus(); } catch (e) {}
+            const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+            try { target.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
+            try { target.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+            try { target.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (e) {}
+            try { target.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (e) {}
+            try { target.click(); } catch (e) {}
+            return 'js:' + (target.innerText || '').trim();
+        }
+        """, default="")
+        if js_clicked:
+            log(f"[*] Bot başlatma (JS #{attempt}): {js_clicked}")
+            return js_clicked
+
+        return ""
+
+    def _check_computer_upsell_or_lock(self) -> str:
+        """Seçilen bot Premium/Diamond kilidi arkasındaysa uyarı metnini döndürür."""
+        return str(safe_evaluate(self.page, """
+        () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 120 && r.height > 40;
+            };
+            const modals = document.querySelectorAll('[role="dialog"], .cc-modal-component, .modal-container-component, [class*="upsell"], [class*="membership"]');
+            for (const m of modals) {
+                if (!vis(m)) continue;
+                const t = norm(m.innerText || '');
+                if (
+                    t.includes('free trial') || t.includes('ucretsiz dene') || t.includes('premium') ||
+                    t.includes('diamond') || t.includes('elmas') || t.includes('upgrade') || t.includes('uyeligini yukselt')
+                ) {
+                    return (m.innerText || '').trim().slice(0, 140);
+                }
+            }
+            return '';
+        }
+        """, default="") or "")
+
+    def _log_computer_sidebar_debug(self):
+        """Bot başlatılamazsa yan paneldeki tüm görünür butonları loga yazar (sorun teşhisi için)."""
+        info = safe_evaluate(self.page, """
+        () => {
+            const board = document.querySelector('wc-chess-board, chess-board');
+            const minLeft = board ? (board.getBoundingClientRect().right - 30) : 450;
+            const out = [];
+            const walk = (root) => {
+                if (!root) return;
+                const stack = [root];
+                while (stack.length) {
+                    const n = stack.pop();
+                    if (!n || n.nodeType !== 1) continue;
+                    const tag = (n.tagName || '').toLowerCase();
+                    if (tag === 'button' || tag === 'a' || n.getAttribute('role') === 'button') {
+                        const r = n.getBoundingClientRect();
+                        if (r.width >= 30 && r.height >= 20 && r.left >= minLeft) {
+                            const st = getComputedStyle(n);
+                            out.push({
+                                tag,
+                                txt: (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+                                cls: (typeof n.className === 'string' ? n.className : '').slice(0, 60),
+                                bg: st.backgroundColor,
+                                dis: !!(n.disabled || n.getAttribute('aria-disabled') === 'true'),
+                                box: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+                            });
+                        }
+                    }
+                    if (n.shadowRoot) {
+                        for (let i = n.shadowRoot.children.length - 1; i >= 0; i--) stack.push(n.shadowRoot.children[i]);
+                    }
+                    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+                }
+            };
+            walk(document.body);
+            return out.slice(0, 15);
+        }
+        """, default=[])
+        log(f"[!] Yan panel buton teşhisi (url={self.page.url}): {json.dumps(info, ensure_ascii=False)}")
 
     def _wait_computer_game_start(self, timeout_sec: float = 35.0) -> bool:
         """Chess.com /play/computer maçının (saat/URL değişimi olmadan) başladığını doğrular."""
         deadline = time.time() + timeout_sec
-        reclick_count = 0
         start_pieces = self.get_pieces()
+        click_attempt = 0
+        last_click_ts = 0.0
 
         while time.time() < deadline:
             if DASHBOARD.is_stop_requested():
@@ -5259,70 +5771,24 @@ class ChessComAdapter(BaseSiteAdapter):
                 time.sleep(1.2)
                 continue
 
-            gbox = self.find_green_sidebar_button_box()
-            if gbox:
-                gtxt = normalize_tr(gbox.get("text", ""))
-                # Hâlâ Play / Oyna / Choose butonu görünüyorsa (ör. 2. adım açıldıysa) tekrar tıkla
-                if reclick_count < 3 and any(k in gtxt for k in ("play", "oyna", "start", "baslat", "başlat", "choose", "sec", "seç")):
-                    reclick_count += 1
-                    log(f"[*] Bot başlatma butonuna tıklanıyor ({reclick_count}/3): '{gbox.get('text', '')}'")
-                    tx = gbox["x"] + gbox["width"] * random.uniform(0.32, 0.68)
-                    ty = gbox["y"] + gbox["height"] * random.uniform(0.32, 0.68)
-                    self.mouse.click_at(tx, ty)
-                    time.sleep(1.3)
-                    continue
-
-            # Oyun içi kontrollerden biri göründüyse maç başlamıştır
-            in_game = safe_evaluate(self.page, """
-            () => {
-                if (document.querySelector('.game-over-modal-content, .game-over-header-component')) return false;
-                const vis = (el) => {
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 12 && r.height > 12;
-                };
-                const liveSels = [
-                    '.resign-button-component',
-                    '[data-cy="resign-button"]',
-                    'button[aria-label*="Resign" i]',
-                    'button[aria-label*="Terk" i]',
-                    '[data-cy="new-game-button"]',
-                    '.new-game-button-component',
-                    '.takeback-button-component',
-                    '.hint-button-component',
-                    '[data-cy="hint-button"]',
-                    '.game-controls-controller-component',
-                    '.computer-move-list',
-                    'wc-simple-move-list'
-                ];
-                for (const s of liveSels) {
-                    const el = document.querySelector(s);
-                    if (vis(el)) return true;
-                }
-                const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar');
-                if (sidebar) {
-                    const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
-                    for (const b of sidebar.querySelectorAll('button')) {
-                        if (!vis(b)) continue;
-                        const t = norm(b.innerText || b.getAttribute('aria-label') || '');
-                        if (t === 'resign' || t === 'terk et' || t === 'hint' || t === 'ipucu' || t === 'retry' || t === 'geri al' || t === 'new' || t === 'yeni') {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            """, default=False)
-            if in_game and not gbox:
+            if self._is_computer_game_active(start_pieces):
                 return True
 
-            # Siyah olarak oynuyorsak Chess.com botu ilk hamleyi yapmış olabilir
-            cur_pieces = self.get_pieces()
-            if start_pieces and cur_pieces and cur_pieces != start_pieces and not gbox:
-                return True
+            upsell = self._check_computer_upsell_or_lock()
+            if upsell:
+                raise RuntimeError(f"Seçilen Chess.com botu Premium üyelik gerektiriyor olabilir: {upsell[:80]}")
 
-            time.sleep(0.45)
-        return False
+            now = time.time()
+            if click_attempt < 5 and (now - last_click_ts) >= 2.2:
+                click_attempt += 1
+                last_click_ts = now
+                self._click_computer_play_button(attempt=click_attempt)
+                time.sleep(0.8)
+                self.handle_blocking_modal()
+                continue
+
+            time.sleep(0.4)
+        return self._is_computer_game_active(start_pieces)
 
     def _try_rematch_computer(self, timeout_sec: float = 12.0) -> bool:
         """Çoklu Chess.com bot maçında Rövanş / Rematch butonuna basıp yeni maçı başlatır."""
@@ -5360,6 +5826,7 @@ class ChessComAdapter(BaseSiteAdapter):
             game_over_outcome="",
             game_over_reason="",
             game_over_reason_code="",
+            latest_win_ss=None,
             game_url="",
             last_move_meta="--",
             my_name="",
@@ -5402,34 +5869,17 @@ class ChessComAdapter(BaseSiteAdapter):
         if bot_label:
             self._select_chesscom_bot_in_sidebar(bot_label)
 
-        # 2 adımlı ekran / Challenge modu / Renk seçimi
+        # Renk seçimi ([Beyaz][?][Siyah]) ve varsa 2 adımlı ekran / Challenge modu
         self._configure_chesscom_computer_options(BOT_COLOR)
 
-        # Yeşil Play / Oyna butonuna bas
-        if not self.click_start_play_button(timeout_sec=8.0):
-            # Alternatif seçicilerle dene
-            for sel in [
-                "button[data-cy='bot-selection-play']",
-                "button:has-text('Choose')",
-                "button:has-text('Seç')",
-                "button:has-text('Play')",
-                "button:has-text('Oyna')",
-                "button:has-text('Oyunu Başlatın')",
-            ]:
-                try:
-                    loc = self.page.locator(sel).first
-                    if loc.is_visible(timeout=400):
-                        loc.click(timeout=2000)
-                        time.sleep(1.0)
-                        break
-                except Exception:
-                    pass
-
-        time.sleep(1.2)
+        # Yeşil Oyna / Play butonuna bas (kademeli: fare -> Playwright -> JS)
+        self._click_computer_play_button(attempt=1)
+        time.sleep(1.4)
         self.handle_blocking_modal()
 
         log(f"[*] Chess.com botu ({bot_label}) ile maç başlaması bekleniyor...")
         if not self._wait_computer_game_start(timeout_sec=35.0):
+            self._log_computer_sidebar_debug()
             self.page.screenshot(path="debug_computer_start_error.png")
             raise RuntimeError(f"Chess.com botu ({bot_label}) ile maç başlatılamadı: {self.page.url}")
 
@@ -7075,8 +7525,41 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             last_result=last_res_obj,
         )
         DASHBOARD.update_board(board, orientation)
-        DASHBOARD.publish_live_state_async()
         log(f"[+] Maç sona erdi -> {summary}")
+
+        # Chess.com botuna karşı galibiyette temiz zafer ekran görüntüsü al ve galeriye yükle
+        if GAME_MODE == "vs_computer" and outcome == "Kazandın":
+            try:
+                log("[*] Bot zaferi! Zafer ekran görüntüsü alınıyor...")
+                time.sleep(1.6)  # Chess.com zafer penceresi/tacı tamamen otursun
+                os.makedirs("wins", exist_ok=True)
+                raw_bot_name = str(last_res_obj.get("opp_name") or extract_chesscom_bot_name(FRIEND_TARGET) or "bot")
+                bot_slug = re.sub(r"[^a-z0-9]+", "_", normalize_tr(raw_bot_name)).strip("_") or "bot"
+                ts_tag = time.strftime("%Y%m%d_%H%M%S")
+                win_ss_path = os.path.join("wins", f"win_{bot_slug}_{ts_tag}.png")
+                adapter.page.screenshot(path=win_ss_path)
+                score_str = "0 - 1" if is_black else "1 - 0"
+                ss_entry = DASHBOARD.publish_win_screenshot(
+                    win_ss_path,
+                    {
+                        "bot_name": raw_bot_name,
+                        "bot_rating": str(last_res_obj.get("opp_rating") or ""),
+                        "my_name": str(DASHBOARD.get_config("my_name", "") or ""),
+                        "reason": reason,
+                        "score": score_str,
+                        "moves": len(board.move_stack),
+                        "accuracy": str(DASHBOARD.get_config("accuracy_profile", ACCURACY_PROFILE)),
+                        "site": adapter.site_name,
+                        "game_url": game_url,
+                        "finished_at": last_res_obj["finished_at"],
+                    },
+                )
+                last_res_obj["win_ss"] = ss_entry
+                DASHBOARD.update(last_result=last_res_obj, latest_win_ss=ss_entry)
+            except Exception as ss_exc:
+                log(f"[!] Zafer ekran görüntüsü alınamadı: {ss_exc}")
+
+        DASHBOARD.publish_live_state_async()
         try:
             adapter.page.screenshot(path=f"debug_gameover_{int(time.time())}.png")
         except Exception:
