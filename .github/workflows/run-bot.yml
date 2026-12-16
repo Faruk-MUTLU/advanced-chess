@@ -55,7 +55,7 @@ on:
         default: true
         type: boolean
       game_mode:
-        description: 'Maç türü (normal / dostluk maçı)'
+        description: 'Maç türü (normal / dostluk / Chess.com botu)'
         required: false
         default: 'normal'
         type: choice
@@ -64,8 +64,9 @@ on:
           - 'friend_accept'
           - 'friend_link'
           - 'friend_challenge'
+          - 'vs_computer'
       friend_target:
-        description: 'Dostluk maçı arkadaş kullanıcı adı veya davet linki'
+        description: 'Arkadaş adı/linki veya Chess.com bot adı (örn: Martin, Nelson, Wally, Li)'
         required: false
         default: ''
         type: string
@@ -77,6 +78,15 @@ on:
         options:
           - 'casual'
           - 'rated'
+      bot_color:
+        description: 'Chess.com botuna karşı renk seçimi (random / white / black)'
+        required: false
+        default: 'random'
+        type: choice
+        options:
+          - 'random'
+          - 'white'
+          - 'black'
 
 jobs:
   run-chess-bot:
@@ -222,6 +232,7 @@ jobs:
           GAME_MODE: ${{ inputs.game_mode }}
           FRIEND_TARGET: ${{ inputs.friend_target }}
           FRIENDLY_RATED: ${{ inputs.friendly_rated }}
+          BOT_COLOR: ${{ inputs.bot_color }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" .venv/bin/python -u bot.py
 
       - name: Güncel oturumları kaydet
