@@ -28,19 +28,35 @@ MAX_GAMES = max(1, int((os.getenv("MAX_GAMES") or "1").strip()))
 ACCURACY_PROFILE = (os.getenv("ACCURACY_PROFILE") or "70-80").strip()
 LIVE_VIEW = (os.getenv("LIVE_VIEW") or "true").strip().lower() == "true"
 GAME_MODE = (os.getenv("GAME_MODE") or "normal").strip().lower()
-if GAME_MODE not in ("normal", "friend_accept", "friend_link", "friend_challenge"):
+if GAME_MODE not in ("normal", "friend_accept", "friend_link", "friend_challenge", "vs_computer"):
     GAME_MODE = "normal"
 FRIEND_TARGET = (os.getenv("FRIEND_TARGET") or "").strip()
 FRIENDLY_RATED = (os.getenv("FRIENDLY_RATED") or "casual").strip().lower()
 if FRIENDLY_RATED not in ("casual", "rated"):
     FRIENDLY_RATED = "casual"
+BOT_COLOR = (os.getenv("BOT_COLOR") or "random").strip().lower()
+if BOT_COLOR not in ("random", "white", "black"):
+    BOT_COLOR = "random"
 
-if GAME_MODE == "friend_link" and FRIEND_TARGET:
+if GAME_MODE == "vs_computer":
+    SITE = "chess.com"
+elif GAME_MODE == "friend_link" and FRIEND_TARGET:
     _ft_low = FRIEND_TARGET.lower()
     if "lichess.org" in _ft_low:
         SITE = "lichess.org"
     elif "chess.com" in _ft_low:
         SITE = "chess.com"
+
+
+def extract_chesscom_bot_name(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"chess\.com/play/computer/([A-Za-z0-9_-]+)", s, re.I)
+    if m:
+        s = m.group(1)
+    s = re.sub(r"-bot$", "", s, flags=re.I)
+    return s.strip()
 
 
 def extract_friend_username(raw: str) -> str:
@@ -1328,8 +1344,15 @@ function render(s) {
   document.getElementById("accPill").textContent = `%${s.accuracy_profile}`;
   const modePill = document.getElementById("modePill");
   if (modePill) {
-    const isFr = s.game_mode && s.game_mode !== "normal";
-    modePill.style.display = isFr ? "inline-block" : "none";
+    if (s.game_mode === "vs_computer") {
+      modePill.textContent = "🤖 Bot VS";
+      modePill.style.display = "inline-block";
+    } else if (s.game_mode && s.game_mode !== "normal") {
+      modePill.textContent = "🤝 Dostluk";
+      modePill.style.display = "inline-block";
+    } else {
+      modePill.style.display = "none";
+    }
   }
 
   const statusEl = document.getElementById("statusText");
@@ -4419,7 +4442,8 @@ class ChessComAdapter(BaseSiteAdapter):
             const boardTop = br ? Math.round(br.top) : -1;
 
             const sbEl = document.querySelector(
-                '#board-layout-sidebar, .board-layout-sidebar, .create-game-component, .new-game-index-component, .quick-play-component'
+                '#board-layout-sidebar, .board-layout-sidebar, .create-game-component, .new-game-index-component, .quick-play-component, ' +
+                '.bot-selection-component, .selection-menu-component, .bot-selection-scroll, .computer-game-component'
             );
             const sbr = sbEl ? sbEl.getBoundingClientRect() : null;
             const hasSidebar = !!(sbr && sbr.width >= 160 && sbr.height >= 160);
@@ -4991,7 +5015,433 @@ class ChessComAdapter(BaseSiteAdapter):
         log(f"[+] Dostluk maçı başladı: {self.page.url}")
         return self.page.url
 
+    def _dismiss_computer_intro(self):
+        """Chess.com /play/computer ilk girişte 'Play the bots -> Start' karşılama ekranı çıkarırsa kapatır."""
+        clicked = safe_evaluate(self.page, """
+        () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+            const vis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 40 && r.height > 20;
+            };
+            const modals = document.querySelectorAll('[role="dialog"], .cc-modal-component, .modal-container-component, .coach-intro-component, [class*="onboarding"], [class*="intro"]');
+            for (const m of modals) {
+                if (!vis(m)) continue;
+                const mt = norm(m.innerText || '');
+                if (mt.includes('kutuyu isaretleyin') || mt.includes('verify you are human') || mt.includes('cloudflare')) continue;
+                for (const b of m.querySelectorAll('button')) {
+                    if (!vis(b) || b.disabled) continue;
+                    const bt = norm(b.innerText || '');
+                    if (bt === 'start' || bt === 'basla' || bt === 'başla' || bt === 'devam' || bt === 'continue' || bt === 'got it' || bt === 'anladim') {
+                        b.click();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        """, default=False)
+        if clicked:
+            log("[*] Bot karşılama ekranı geçildi.")
+            time.sleep(1.0)
+
+    def _select_chesscom_bot_in_sidebar(self, bot_name: str) -> bool:
+        """Chess.com /play/computer yan panelinde istenen botu bulup seçer (gerekirse kapalı kategorileri açar)."""
+        clean = extract_chesscom_bot_name(bot_name)
+        if not clean:
+            return True
+
+        target_norm = normalize_tr(clean)
+
+        # 1) Zaten seçili mi kontrol et (ör. doğrudan /play/computer/Martin-BOT URL'si açıldıysa)
+        already = safe_evaluate(self.page, f"""
+        () => {{
+            const target = {json.dumps(target_norm)};
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const checkSels = [
+                '#board-layout-player-top',
+                '.board-layout-player-top',
+                '.selected-bot-component',
+                '.bot-selection-header',
+                '[class*="selected-bot"]',
+                '.selection-menu-header'
+            ];
+            for (const sel of checkSels) {{
+                const el = document.querySelector(sel);
+                if (!el) continue;
+                const txt = norm(el.innerText || '');
+                if (txt && txt.includes(target)) return true;
+            }}
+            return false;
+        }}
+        """, default=False)
+        if already:
+            log(f"[+] Chess.com botu zaten seçili: {clean}")
+            return True
+
+        # 2) Yan paneldeki listeden ara; bulamazsa kapalı kategori başlıklarını (accordion) açıp tekrar ara
+        for pass_idx in range(2):
+            found = safe_evaluate(self.page, f"""
+            () => {{
+                const target = {json.dumps(target_norm)};
+                const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+                const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar, .bot-selection-component, .selection-menu-component') || document.body;
+
+                const isMatch = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 24 || r.height < 24) return false;
+                    const txt = norm(el.innerText || '');
+                    const aria = norm(el.getAttribute('aria-label') || '');
+                    const title = norm(el.getAttribute('title') || '');
+                    const dataBot = norm(el.getAttribute('data-bot') || el.getAttribute('data-bot-name') || el.getAttribute('data-cy') || '');
+                    const img = el.querySelector('img');
+                    const alt = img ? norm(img.getAttribute('alt') || '') : '';
+                    const combined = [txt, aria, title, dataBot, alt].join(' ');
+                    if (!combined.includes(target)) return false;
+                    // Kelime sınırıyla eşleşme önceliği (örn. 'li' ararken 'elani' seçilmesin)
+                    const re = new RegExp('(^|[^a-z0-9])' + target.replace(/[.*+?^${{}}()|[\\]\\\\]/g, '\\\\$&') + '($|[^a-z0-9])');
+                    return re.test(combined);
+                }};
+
+                const cands = sidebar.querySelectorAll(
+                    '[data-cy*="bot"], [class*="bot-selection-item"], [class*="bot-card"], [class*="bot-item"], ' +
+                    '.bot-selection-scroll li, .bot-selection-scroll button, .bot-selection-scroll [role="button"], ' +
+                    '.selection-menu-component li, .selection-menu-component button, ul li button, ul li div[role="button"]'
+                );
+                let bestEl = null;
+                let bestArea = 1e12;
+                for (const el of cands) {{
+                    if (!isMatch(el)) continue;
+                    const r = el.getBoundingClientRect();
+                    const area = r.width * r.height;
+                    if (area < bestArea) {{
+                        bestArea = area;
+                        bestEl = el;
+                    }}
+                }}
+                if (!bestEl) {{
+                    // Yedek: resim alt etiketinden tıklanabilir ebeveyni bul
+                    for (const img of sidebar.querySelectorAll('img[alt]')) {{
+                        const alt = norm(img.getAttribute('alt') || '');
+                        const re = new RegExp('(^|[^a-z0-9])' + target.replace(/[.*+?^${{}}()|[\\]\\\\]/g, '\\\\$&') + '($|[^a-z0-9])');
+                        if (re.test(alt)) {{
+                            const clickable = img.closest('button, li, a, [role="button"], [class*="bot"]') || img;
+                            const r = clickable.getBoundingClientRect();
+                            if (r.width > 20 && r.height > 20) {{
+                                bestEl = clickable;
+                                break;
+                            }}
+                        }}
+                    }}
+                }}
+                if (bestEl) {{
+                    try {{ bestEl.scrollIntoView({{ block: 'center', behavior: 'instant' }}); }} catch (e) {{}}
+                    bestEl.click();
+                    return true;
+                }}
+                return false;
+            }}
+            """, default=False)
+            if found:
+                log(f"[+] Chess.com botu listeden seçildi: {clean}")
+                time.sleep(0.9)
+                return True
+
+            if pass_idx == 0:
+                # Kapalı bot kategorilerini (Başlangıç, Orta, İleri, Usta, Motor vb.) genişlet
+                expanded = safe_evaluate(self.page, """
+                () => {
+                    const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar, .bot-selection-component') || document.body;
+                    let cnt = 0;
+                    const headers = sidebar.querySelectorAll(
+                        '[aria-expanded="false"], .bot-group-accordion-toggle, [class*="accordion-header"], [class*="bot-group-header"], [class*="group-toggle"]'
+                    );
+                    for (const h of headers) {
+                        const r = h.getBoundingClientRect();
+                        if (r.width > 40 && r.height > 15) {
+                            try { h.click(); cnt++; } catch (e) {}
+                        }
+                    }
+                    return cnt;
+                }
+                """, default=0)
+                if expanded:
+                    time.sleep(0.8)
+
+        log(f"[!] '{clean}' adlı bot yan panelde doğrudan bulunamadı, mevcut seçili botla devam edilecek.")
+        return False
+
+    def _configure_chesscom_computer_options(self, bot_color: str = "random"):
+        """Chess.com /play/computer 2 adımlı 'Choose/Seç' -> renk & Challenge modu ayarlarını yapar."""
+        # 1) Eğer yeşil buton 'Choose' / 'Seç' ise önce ona tıkla ki renk/mod ekranı açılsın
+        gbox = self.find_green_sidebar_button_box()
+        if gbox:
+            gtxt = normalize_tr(gbox.get("text", ""))
+            if any(k in gtxt for k in ("choose", "sec", "seç", "select")) and not any(k in gtxt for k in ("play", "oyna", "start", "baslat", "başlat")):
+                log(f"[*] Bot onay butonuna tıklanıyor: '{gbox.get('text', '')}'")
+                tx = gbox["x"] + gbox["width"] * random.uniform(0.32, 0.68)
+                ty = gbox["y"] + gbox["height"] * random.uniform(0.32, 0.68)
+                self.mouse.click_at(tx, ty)
+                time.sleep(1.1)
+
+        # 2) Mümkünse 'Challenge / Meydan Okuma' modunu seç (koç pop-up'larını azaltır) ve istenen rengi seç
+        safe_evaluate(self.page, f"""
+        () => {{
+            const wantColor = {json.dumps(bot_color)};
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+            const vis = (el) => {{
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 14 && r.height > 14;
+            }};
+            const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar, .computer-game-component') || document.body;
+
+            // Challenge / Meydan Okuma modu
+            for (const el of sidebar.querySelectorAll('button, [role="button"], [class*="mode-item"], [class*="challenge-option"]')) {{
+                if (!vis(el)) continue;
+                const t = norm(el.innerText || el.getAttribute('aria-label') || '');
+                if (t === 'challenge' || t === 'meydan okuma' || t.startsWith('challenge\\n') || t.startsWith('meydan okuma\\n')) {{
+                    try {{ el.click(); }} catch (e) {{}}
+                    break;
+                }}
+            }}
+
+            // Renk seçimi (white / black)
+            if (wantColor === 'white' || wantColor === 'black') {{
+                const keywords = wantColor === 'white'
+                    ? ['white', 'beyaz']
+                    : ['black', 'siyah'];
+                const colorSels = [
+                    `[data-cy*="color-${{wantColor}}"]`,
+                    `[data-cy*="${{wantColor}}-color"]`,
+                    `.select-playing-as button`,
+                    `[class*="color-selector"] button`,
+                    `[class*="playing-as"] button`,
+                    `button[aria-label]`,
+                    `button[title]`
+                ];
+                for (const sel of colorSels) {{
+                    for (const btn of sidebar.querySelectorAll(sel)) {{
+                        if (!vis(btn) || btn.disabled) continue;
+                        const meta = norm(
+                            (btn.getAttribute('aria-label') || '') + ' ' +
+                            (btn.getAttribute('title') || '') + ' ' +
+                            (btn.getAttribute('data-cy') || '') + ' ' +
+                            (btn.className || '') + ' ' +
+                            (btn.innerText || '')
+                        );
+                        if (keywords.some(k => meta.includes(k)) && !meta.includes('random') && !meta.includes('rastgele')) {{
+                            btn.click();
+                            return true;
+                        }}
+                    }}
+                }}
+            }}
+            return false;
+        }}
+        """, default=False)
+        time.sleep(0.5)
+
+    def _wait_computer_game_start(self, timeout_sec: float = 35.0) -> bool:
+        """Chess.com /play/computer maçının (saat/URL değişimi olmadan) başladığını doğrular."""
+        deadline = time.time() + timeout_sec
+        reclick_count = 0
+        start_pieces = self.get_pieces()
+
+        while time.time() < deadline:
+            if DASHBOARD.is_stop_requested():
+                return False
+
+            if self.has_turnstile_widget():
+                self.handle_turnstile_modal()
+                time.sleep(1.2)
+                continue
+
+            gbox = self.find_green_sidebar_button_box()
+            if gbox:
+                gtxt = normalize_tr(gbox.get("text", ""))
+                # Hâlâ Play / Oyna / Choose butonu görünüyorsa (ör. 2. adım açıldıysa) tekrar tıkla
+                if reclick_count < 3 and any(k in gtxt for k in ("play", "oyna", "start", "baslat", "başlat", "choose", "sec", "seç")):
+                    reclick_count += 1
+                    log(f"[*] Bot başlatma butonuna tıklanıyor ({reclick_count}/3): '{gbox.get('text', '')}'")
+                    tx = gbox["x"] + gbox["width"] * random.uniform(0.32, 0.68)
+                    ty = gbox["y"] + gbox["height"] * random.uniform(0.32, 0.68)
+                    self.mouse.click_at(tx, ty)
+                    time.sleep(1.3)
+                    continue
+
+            # Oyun içi kontrollerden biri göründüyse maç başlamıştır
+            in_game = safe_evaluate(self.page, """
+            () => {
+                if (document.querySelector('.game-over-modal-content, .game-over-header-component')) return false;
+                const vis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 12 && r.height > 12;
+                };
+                const liveSels = [
+                    '.resign-button-component',
+                    '[data-cy="resign-button"]',
+                    'button[aria-label*="Resign" i]',
+                    'button[aria-label*="Terk" i]',
+                    '[data-cy="new-game-button"]',
+                    '.new-game-button-component',
+                    '.takeback-button-component',
+                    '.hint-button-component',
+                    '[data-cy="hint-button"]',
+                    '.game-controls-controller-component',
+                    '.computer-move-list',
+                    'wc-simple-move-list'
+                ];
+                for (const s of liveSels) {
+                    const el = document.querySelector(s);
+                    if (vis(el)) return true;
+                }
+                const sidebar = document.querySelector('#board-layout-sidebar, .board-layout-sidebar');
+                if (sidebar) {
+                    const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase().trim();
+                    for (const b of sidebar.querySelectorAll('button')) {
+                        if (!vis(b)) continue;
+                        const t = norm(b.innerText || b.getAttribute('aria-label') || '');
+                        if (t === 'resign' || t === 'terk et' || t === 'hint' || t === 'ipucu' || t === 'retry' || t === 'geri al' || t === 'new' || t === 'yeni') {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            """, default=False)
+            if in_game and not gbox:
+                return True
+
+            # Siyah olarak oynuyorsak Chess.com botu ilk hamleyi yapmış olabilir
+            cur_pieces = self.get_pieces()
+            if start_pieces and cur_pieces and cur_pieces != start_pieces and not gbox:
+                return True
+
+            time.sleep(0.45)
+        return False
+
+    def _try_rematch_computer(self, timeout_sec: float = 12.0) -> bool:
+        """Çoklu Chess.com bot maçında Rövanş / Rematch butonuna basıp yeni maçı başlatır."""
+        log("[*] Chess.com botuyla rövanş başlatılıyor...")
+        DASHBOARD.update(status="🤖 Rövanş başlatılıyor...", status_tone="")
+        for sel in [
+            "[data-cy='game-over-rematch-button']",
+            "button:has-text('Rematch')",
+            "button:has-text('Rövanş')",
+            "button:has-text('Play Again')",
+            "button:has-text('Tekrar Oyna')",
+        ]:
+            try:
+                loc = self.page.locator(sel).first
+                if loc.is_visible(timeout=500):
+                    loc.click(timeout=2500)
+                    time.sleep(1.5)
+                    if not self.is_game_over() and self._wait_computer_game_start(timeout_sec=timeout_sec):
+                        log("[+] Chess.com botuyla rövanş başladı!")
+                        return True
+                    break
+            except Exception:
+                pass
+        return False
+
+    def _start_chesscom_computer(self, target: str, prev_game_url: str, game_idx: int) -> str:
+        self._ws_game_info = {}
+        self._callback_cache = {}
+        bot_label = extract_chesscom_bot_name(target) or "Martin"
+
+        DASHBOARD.update(
+            status=f"🤖 Chess.com botu hazırlanıyor ({bot_label})...",
+            status_tone="",
+            game_over=False,
+            game_over_outcome="",
+            game_over_reason="",
+            game_over_reason_code="",
+            game_url="",
+            last_move_meta="--",
+            my_name="",
+            my_rating="",
+            opp_name=bot_label,
+            opp_rating="",
+        )
+
+        # Çoklu maçta önce doğrudan Rövanş butonunu dene
+        if game_idx > 1 and prev_game_url and "/play/computer" in (self.page.url or ""):
+            if self._try_rematch_computer(timeout_sec=12.0):
+                self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
+                time.sleep(0.8)
+                return self.page.url
+
+        # Hedef URL'yi belirle
+        raw_t = (target or "").strip()
+        if raw_t.startswith("http") and "chess.com/play/computer" in raw_t.lower():
+            target_url = raw_t
+        elif bot_label and normalize_tr(bot_label) not in ("komodo", "engine", "motor", "bilgisayar", "computer"):
+            slug = re.sub(r"\s+", "-", bot_label.strip())
+            if not re.search(r"-bot$", slug, re.I):
+                slug = f"{slug}-BOT"
+            target_url = f"https://www.chess.com/play/computer/{slug}"
+        else:
+            target_url = "https://www.chess.com/play/computer"
+
+        log(f"[*] Chess.com bot sayfası açılıyor: {target_url} (hedef: {bot_label} | renk: {BOT_COLOR})")
+        ok = self.load_play_page_reliably(target_url)
+        if not ok and target_url != "https://www.chess.com/play/computer":
+            log("[*] Doğrudan bot linki açılmadı, genel /play/computer sayfasına geçiliyor...")
+            self.load_play_page_reliably("https://www.chess.com/play/computer")
+
+        time.sleep(1.5)
+        self.handle_turnstile_modal()
+        self._dismiss_computer_intro()
+        dismiss_popups_and_banners(self.page, self.is_game_over)
+
+        # İstenen bot henüz seçili değilse yan panelden seç
+        if bot_label:
+            self._select_chesscom_bot_in_sidebar(bot_label)
+
+        # 2 adımlı ekran / Challenge modu / Renk seçimi
+        self._configure_chesscom_computer_options(BOT_COLOR)
+
+        # Yeşil Play / Oyna butonuna bas
+        if not self.click_start_play_button(timeout_sec=8.0):
+            # Alternatif seçicilerle dene
+            for sel in [
+                "button[data-cy='bot-selection-play']",
+                "button:has-text('Choose')",
+                "button:has-text('Seç')",
+                "button:has-text('Play')",
+                "button:has-text('Oyna')",
+                "button:has-text('Oyunu Başlatın')",
+            ]:
+                try:
+                    loc = self.page.locator(sel).first
+                    if loc.is_visible(timeout=400):
+                        loc.click(timeout=2000)
+                        time.sleep(1.0)
+                        break
+                except Exception:
+                    pass
+
+        time.sleep(1.2)
+        self.handle_blocking_modal()
+
+        log(f"[*] Chess.com botu ({bot_label}) ile maç başlaması bekleniyor...")
+        if not self._wait_computer_game_start(timeout_sec=35.0):
+            self.page.screenshot(path="debug_computer_start_error.png")
+            raise RuntimeError(f"Chess.com botu ({bot_label}) ile maç başlatılamadı: {self.page.url}")
+
+        self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
+        time.sleep(1.0)
+        dismiss_popups_and_banners(self.page, self.is_game_over)
+        log(f"[+] Chess.com bot maçı başladı ({bot_label}): {self.page.url}")
+        return self.page.url
+
     def start_new_game(self, prev_game_url: str = "", game_idx: int = 1) -> str:
+        if GAME_MODE == "vs_computer":
+            return self._start_chesscom_computer(FRIEND_TARGET, prev_game_url, game_idx)
         if GAME_MODE != "normal":
             return self._start_chesscom_friendly(GAME_MODE, FRIEND_TARGET, prev_game_url, game_idx)
         self._ws_game_info = {}
@@ -5652,10 +6102,13 @@ class ChessComAdapter(BaseSiteAdapter):
         if not my_name and self.username and "@" not in self.username:
             my_name = self.username.strip()
 
+        if GAME_MODE == "vs_computer" and not opp_name and FRIEND_TARGET:
+            opp_name = extract_chesscom_bot_name(FRIEND_TARGET)
+
         # Katman 5: Hâlâ Elo boşsa Chess.com herkese açık istatistik API'sinden tamamla
         if my_name and not my_rating:
             my_rating = self._fetch_chesscom_api_rating(my_name)
-        if opp_name and not opp_rating:
+        if opp_name and not opp_rating and GAME_MODE != "vs_computer":
             opp_rating = self._fetch_chesscom_api_rating(opp_name)
 
         return {
@@ -5697,7 +6150,8 @@ class ChessComAdapter(BaseSiteAdapter):
 
             const overBtns = document.querySelector(
                 '.game-over-buttons-component, .game-review-buttons-component, ' +
-                '[data-cy="game-over-rematch-button"], [data-cy="game-over-new-game-button"], .game-over-modal-buttons'
+                '[data-cy="game-over-rematch-button"], [data-cy="game-over-new-game-button"], ' +
+                '[data-cy="new-bot-button"], .game-over-modal-buttons, .bot-game-over-component'
             );
             const liveActions = document.querySelector(
                 '.resign-button-component, [data-cy="resign-button"], .abort-button-component, [data-cy="abort-button"]'
