@@ -4644,75 +4644,197 @@ class ChessComAdapter(BaseSiteAdapter):
         self.username = os.getenv("CHESS_USERNAME")
         self.password = os.getenv("CHESS_PASSWORD")
         self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
-        self._api_rating_cache: dict[str, tuple[str, float]] = {}
-        self._ws_game_info: dict[str, str] = {}
+        self._api_rating_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._ws_games_by_id: dict[str, dict[str, str]] = {}
         self._callback_cache: dict[str, dict[str, str]] = {}
+        self._detected_time_class: str = ""
         self._failed_asset_count: int = 0
         self._attach_network_sniffer()
 
-    def _extract_players_from_payload(self, obj, depth: int = 0):
-        """WebSocket veya HTTP JSON paketlerinden oyuncu adı ve Elo bilgilerini ayıklar."""
+    def _reset_game_player_caches(self):
+        self._ws_games_by_id = {}
+        self._callback_cache = {}
+        self._api_rating_cache = {}
+        self._detected_time_class = ""
+
+    @staticmethod
+    def _normalize_elo(val) -> str:
+        if val is None or isinstance(val, bool):
+            return ""
+        s = str(val).strip()
+        m = re.match(r"^\(?\s*(\d{3,4}\??)\s*\)?$", s)
+        if not m:
+            return ""
+        num_str = m.group(1)
+        try:
+            num = int(num_str.rstrip("?"))
+        except ValueError:
+            return ""
+        return num_str if (100 <= num <= 4000) else ""
+
+    @staticmethod
+    def _extract_game_id_from_url(url: str) -> str:
+        if not url:
+            return ""
+        m = re.search(r"/(?:game/(?:live/|daily/)?|service/battle/games/)(\d{5,})", url)
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _infer_time_class(raw_tc: str = "", base_sec: float | None = None, inc_sec: float = 0.0) -> str:
+        tc = str(raw_tc or "").strip().lower()
+        if tc in ("bullet", "blitz", "rapid", "daily"):
+            return tc
+        if "/" in tc:
+            return "daily"
+        m_plus = re.match(r"^(\d+)(?:\+(\d+))?$", tc)
+        if m_plus:
+            b = int(m_plus.group(1))
+            inc = int(m_plus.group(2) or 0)
+            b_sec = b if b >= 60 else (b * 60)
+            est = b_sec + 40 * inc
+            if est < 180:
+                return "bullet"
+            if est < 600:
+                return "blitz"
+            return "rapid"
+        if base_sec is not None and base_sec > 0:
+            est = float(base_sec) + 40.0 * float(inc_sec or 0.0)
+            if est < 165:
+                return "bullet"
+            if est < 540:
+                return "blitz"
+            return "rapid"
+        return ""
+
+    def _merge_game_bucket(self, game_id: str, updates: dict[str, str]):
+        if not game_id or not updates:
+            return
+        bucket = self._ws_games_by_id.setdefault(game_id, {})
+        for k, v in updates.items():
+            if v:
+                bucket[k] = v
+        if len(self._ws_games_by_id) > 25:
+            for old_k in list(self._ws_games_by_id.keys())[:-20]:
+                if old_k != game_id:
+                    self._ws_games_by_id.pop(old_k, None)
+
+    def _extract_players_from_payload(self, obj, game_id_hint: str = "", depth: int = 0):
+        """Yalnızca belirli bir game_id'ye ait WebSocket/HTTP JSON paketlerinden renk-doğrulamalı oyuncu/Elo ayıklar."""
         if depth > 6 or obj is None:
             return
         if isinstance(obj, list):
             for item in obj[:15]:
-                self._extract_players_from_payload(item, depth + 1)
+                self._extract_players_from_payload(item, game_id_hint=game_id_hint, depth=depth + 1)
             return
         if not isinstance(obj, dict):
             return
 
-        # 1) pgnHeaders biçimi (White, Black, WhiteElo, BlackElo)
+        gid = game_id_hint
+        if not gid:
+            looks_like_game = any(
+                k in obj for k in ("pgnHeaders", "moveList", "moves", "plyCount", "players", "timeClass", "baseTime1", "fen")
+            )
+            if looks_like_game:
+                raw_id = obj.get("id") or obj.get("gameId") or obj.get("game_id")
+                if raw_id is not None and re.match(r"^\d{6,}$", str(raw_id).strip()):
+                    gid = str(raw_id).strip()
+            if not gid and isinstance(obj.get("game"), dict):
+                raw_id = obj["game"].get("id") or obj["game"].get("gameId")
+                if raw_id is not None and re.match(r"^\d{6,}$", str(raw_id).strip()):
+                    gid = str(raw_id).strip()
+
+        extracted: dict[str, str] = {}
+
+        tc_raw = obj.get("timeClass") or obj.get("time_class")
+        if tc_raw:
+            tc_norm = self._infer_time_class(str(tc_raw))
+            if tc_norm:
+                extracted["time_class"] = tc_norm
+        elif obj.get("baseTime1") is not None:
+            try:
+                bt = float(obj.get("baseTime1"))
+                b_sec = bt / 10.0 if bt >= 600 and (bt % 10 == 0) and bt > 3600 else bt
+                inc_raw = float(obj.get("timeIncrement1") or 0)
+                inc_sec = inc_raw / 10.0 if bt > 3600 else inc_raw
+                tc_norm = self._infer_time_class(base_sec=b_sec, inc_sec=inc_sec)
+                if tc_norm:
+                    extracted["time_class"] = tc_norm
+            except Exception:
+                pass
+
+        # 1) pgnHeaders biçimi (White, Black, WhiteElo, BlackElo, TimeControl)
         hdr = obj.get("pgnHeaders") if isinstance(obj.get("pgnHeaders"), dict) else obj
         if isinstance(hdr, dict) and ("WhiteElo" in hdr or "BlackElo" in hdr):
-            w_name = str(hdr.get("White") or "").strip()
-            b_name = str(hdr.get("Black") or "").strip()
-            w_elo = str(hdr.get("WhiteElo") or "").strip()
-            b_elo = str(hdr.get("BlackElo") or "").strip()
+            w_name = self._clean_username(str(hdr.get("White") or ""))
+            b_name = self._clean_username(str(hdr.get("Black") or ""))
+            w_elo = self._normalize_elo(hdr.get("WhiteElo"))
+            b_elo = self._normalize_elo(hdr.get("BlackElo"))
             if w_name and w_name != "?":
-                self._ws_game_info["white_name"] = w_name
+                extracted["white_name"] = w_name
             if b_name and b_name != "?":
-                self._ws_game_info["black_name"] = b_name
-            if re.match(r"^\d{3,4}\??$", w_elo):
-                self._ws_game_info["white_rating"] = w_elo
-            if re.match(r"^\d{3,4}\??$", b_elo):
-                self._ws_game_info["black_rating"] = b_elo
+                extracted["black_name"] = b_name
+            if w_elo:
+                extracted["white_rating"] = w_elo
+            if b_elo:
+                extracted["black_rating"] = b_elo
+            if hdr.get("TimeControl") and "time_class" not in extracted:
+                tc_norm = self._infer_time_class(str(hdr.get("TimeControl")))
+                if tc_norm:
+                    extracted["time_class"] = tc_norm
 
-        # 2) players listesi ([{uid/username, rating, color}, ...]) veya dict ({top/bottom/white/black})
+        # 2) players listesi veya dict — HER ZAMAN pl.get("color") alanını kontrol et!
+        #    (Chess.com callback'te players.top=black, players.bottom=white döner; renk kontrolü şarttır!)
         players = obj.get("players")
         if isinstance(players, list) and len(players) == 2 and all(isinstance(x, dict) for x in players):
+            has_live_marker = any(k in obj for k in ("moveList", "moves", "plyCount", "seq", "pgnHeaders", "timeClass"))
             for idx, pl in enumerate(players):
-                uname = str(pl.get("uid") or pl.get("username") or "").strip()
+                uname = self._clean_username(str(pl.get("uid") or pl.get("username") or ""))
                 raw_r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
-                r_str = str(raw_r).strip() if raw_r is not None else ""
+                r_str = self._normalize_elo(raw_r)
                 color_raw = str(pl.get("color") or "").strip().lower()
-                if color_raw in ("white", "w", "1") or (not color_raw and idx == 0):
+                side = ""
+                if color_raw in ("white", "w", "1"):
+                    side = "white"
+                elif color_raw in ("black", "b", "2"):
+                    side = "black"
+                elif not color_raw and has_live_marker:
+                    side = "white" if idx == 0 else "black"
+                if side:
                     if uname:
-                        self._ws_game_info["white_name"] = uname
-                    if re.match(r"^\d{3,4}\??$", r_str):
-                        self._ws_game_info["white_rating"] = r_str
-                elif color_raw in ("black", "b", "2") or (not color_raw and idx == 1):
-                    if uname:
-                        self._ws_game_info["black_name"] = uname
-                    if re.match(r"^\d{3,4}\??$", r_str):
-                        self._ws_game_info["black_rating"] = r_str
+                        extracted[f"{side}_name"] = uname
+                    if r_str:
+                        extracted[f"{side}_rating"] = r_str
         elif isinstance(players, dict):
-            for key, prefix in (("white", "white"), ("black", "black"), ("top", "top"), ("bottom", "bottom")):
+            for key in ("white", "black", "top", "bottom"):
                 pl = players.get(key)
-                if isinstance(pl, dict):
-                    uname = str(pl.get("username") or pl.get("uid") or "").strip()
-                    raw_r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
-                    r_str = str(raw_r).strip() if raw_r is not None else ""
+                if not isinstance(pl, dict):
+                    continue
+                uname = self._clean_username(str(pl.get("username") or pl.get("uid") or ""))
+                raw_r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
+                r_str = self._normalize_elo(raw_r)
+                color_raw = str(pl.get("color") or "").strip().lower()
+                side = ""
+                if color_raw in ("white", "w", "1"):
+                    side = "white"
+                elif color_raw in ("black", "b", "2"):
+                    side = "black"
+                elif key in ("white", "black"):
+                    side = key
+                if side:
                     if uname:
-                        self._ws_game_info[f"{prefix}_name"] = uname
-                    if re.match(r"^\d{3,4}\??$", r_str):
-                        self._ws_game_info[f"{prefix}_rating"] = r_str
+                        extracted[f"{side}_name"] = uname
+                    if r_str:
+                        extracted[f"{side}_rating"] = r_str
+
+        if gid and extracted:
+            self._merge_game_bucket(gid, extracted)
 
         for k in ("data", "game", "body", "message"):
             if k in obj and isinstance(obj[k], (dict, list)):
-                self._extract_players_from_payload(obj[k], depth + 1)
+                self._extract_players_from_payload(obj[k], game_id_hint=gid, depth=depth + 1)
 
     def _attach_network_sniffer(self):
-        """Chess.com canlı WebSocket ve callback JSON yanıtlarından oyuncu/Elo bilgisini pasif olarak yakalar."""
+        """Chess.com canlı WebSocket ve callback JSON yanıtlarından yalnızca game_id eşleşen oyuncu/Elo bilgisini yakalar."""
         def on_ws(ws):
             def on_frame(payload):
                 try:
@@ -4735,8 +4857,10 @@ class ChessComAdapter(BaseSiteAdapter):
                 url = resp.url or ""
                 if ("/callback/live/game/" in url or "/callback/daily/game/" in url or "/service/battle/games/" in url):
                     if resp.status == 200:
-                        data = resp.json()
-                        self._extract_players_from_payload(data)
+                        gid = self._extract_game_id_from_url(url)
+                        if gid:
+                            data = resp.json()
+                            self._extract_players_from_payload(data, game_id_hint=gid)
             except Exception:
                 pass
 
@@ -5380,8 +5504,7 @@ class ChessComAdapter(BaseSiteAdapter):
         """, default=False)
 
     def _start_chesscom_friendly(self, mode: str, target: str, prev_game_url: str, game_idx: int) -> str:
-        self._ws_game_info = {}
-        self._callback_cache = {}
+        self._reset_game_player_caches()
         DASHBOARD.update(
             game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="",
             game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating=""
@@ -5548,8 +5671,7 @@ class ChessComAdapter(BaseSiteAdapter):
     def start_new_game(self, prev_game_url: str = "", game_idx: int = 1) -> str:
         if GAME_MODE != "normal":
             return self._start_chesscom_friendly(GAME_MODE, FRIEND_TARGET, prev_game_url, game_idx)
-        self._ws_game_info = {}
-        self._callback_cache = {}
+        self._reset_game_player_caches()
         DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
         log("[*] Chess.com yeni maç başlatılıyor...")
         self.load_play_page_reliably("https://www.chess.com/play/online")
@@ -5710,17 +5832,16 @@ class ChessComAdapter(BaseSiteAdapter):
         return tokens[0].strip() if tokens else s
 
     def _fetch_chesscom_game_callback(self) -> dict[str, str]:
-        """Tarayıcı oturumu içinden Chess.com'un /callback/live/game/<id> JSON uç noktasını okur."""
+        """Tarayıcı oturumu içinden mevcut maçın /callback/live/game/<id> JSON uç noktasını renk-doğrulamalı okur."""
         cur_url = ""
         try:
             cur_url = self.page.url or ""
         except Exception:
             return {}
 
-        m = re.search(r"/game/(?:live/|daily/)?(\d+)", cur_url)
-        if not m:
+        game_id = self._extract_game_id_from_url(cur_url)
+        if not game_id:
             return {}
-        game_id = m.group(1)
         if game_id in self._callback_cache:
             return self._callback_cache[game_id]
 
@@ -5744,60 +5865,58 @@ class ChessComAdapter(BaseSiteAdapter):
 
         out: dict[str, str] = {}
         if isinstance(raw, dict):
-            self._extract_players_from_payload(raw)
-            players = raw.get("players")
-            if isinstance(players, dict):
-                for key in ("top", "bottom"):
-                    pl = players.get(key)
-                    if isinstance(pl, dict):
-                        u = str(pl.get("username") or pl.get("uid") or "").strip()
-                        r = pl.get("rating") if pl.get("rating") is not None else pl.get("elo")
-                        r_s = str(r).strip() if r is not None else ""
-                        if u:
-                            out[f"{key}_name"] = u
-                        if re.match(r"^\d{3,4}\??$", r_s):
-                            out[f"{key}_rating"] = r_s
-            hdr = (raw.get("game") or {}).get("pgnHeaders") if isinstance(raw.get("game"), dict) else None
-            if isinstance(hdr, dict):
-                for hk, ok in (("White", "white_name"), ("Black", "black_name"), ("WhiteElo", "white_rating"), ("BlackElo", "black_rating")):
-                    val = str(hdr.get(hk) or "").strip()
-                    if val and val != "?":
-                        if ok.endswith("_rating") and not re.match(r"^\d{3,4}\??$", val):
-                            continue
-                        out[ok] = val
+            self._extract_players_from_payload(raw, game_id_hint=game_id)
+            bucket = self._ws_games_by_id.get(game_id)
+            if isinstance(bucket, dict):
+                out.update(bucket)
 
-            if out:
-                self._callback_cache[game_id] = out
+            if out.get("white_rating") and out.get("black_rating"):
+                self._callback_cache[game_id] = dict(out)
         return out
 
-    def _fetch_chesscom_api_rating(self, username: str) -> str:
-        """DOM/Callback'te Elo yoksa Chess.com istatistik API'sinden puanı çeker (başarısız olursa 15 sn sonra tekrar dener)."""
+    def _detect_live_time_class(self, hint_tc: str = "") -> str:
+        """Aktif maçın gerçek zaman kategorisini (bullet/blitz/rapid/daily) tespit eder."""
+        if hint_tc:
+            tc = self._infer_time_class(hint_tc)
+            if tc:
+                self._detected_time_class = tc
+                return tc
+        if self._detected_time_class:
+            return self._detected_time_class
+
+        try:
+            my_sec, opp_sec, _, _ = self.get_clocks()
+            secs = [s for s in (my_sec, opp_sec) if s is not None and s > 0]
+            if secs:
+                tc = self._infer_time_class(base_sec=max(secs))
+                if tc:
+                    self._detected_time_class = tc
+                    return tc
+        except Exception:
+            pass
+
+        cfg_tc = str(DASHBOARD.get_config("time_control", TIME_CONTROL))
+        return self._infer_time_class(cfg_tc) or "rapid"
+
+    def _fetch_chesscom_api_rating(self, username: str, time_class: str = "") -> str:
+        """Son çare: Chess.com istatistik API'sinden yalnızca mevcut maçın zaman kategorisindeki Elo'yu çeker."""
         uname = self._clean_username(username).lower()
         if not uname or not re.match(r"^[a-z0-9_-]{2,35}$", uname) or uname in ("opponent", "rakip", "guest", "anonymous"):
             return ""
 
+        tc = self._detect_live_time_class(time_class)
+        stat_key = f"chess_{tc}"
+        cache_key = (uname, stat_key)
+
         now = time.time()
-        cached = self._api_rating_cache.get(uname)
+        cached = self._api_rating_cache.get(cache_key)
         if cached:
             val, ts = cached
-            if val:
+            ttl = 120.0 if val else 15.0
+            if (now - ts) < ttl:
                 return val
-            if (now - ts) < 15.0:
-                return ""
-
-        base_min = 10
-        m_tc = re.match(r"^\s*(\d+)", str(DASHBOARD.get_config("time_control", TIME_CONTROL)))
-        if m_tc:
-            base_min = int(m_tc.group(1))
-        if base_min < 3:
-            order = ("chess_bullet", "chess_blitz", "chess_rapid")
-        elif base_min < 10:
-            order = ("chess_blitz", "chess_rapid", "chess_bullet")
-        else:
-            order = ("chess_rapid", "chess_blitz", "chess_bullet")
 
         data = None
-        # 1) Python urllib ile dene
         try:
             url = f"https://api.chess.com/pub/player/{uname}/stats"
             req = urllib.request.Request(
@@ -5812,7 +5931,6 @@ class ChessComAdapter(BaseSiteAdapter):
         except Exception:
             data = None
 
-        # 2) Yedek: tarayıcı içinden doğrudan fetch
         if not isinstance(data, dict):
             data = safe_evaluate(self.page, f"""
             async () => {{
@@ -5827,25 +5945,93 @@ class ChessComAdapter(BaseSiteAdapter):
             """, default=None)
 
         if isinstance(data, dict):
-            for key in order:
-                rating_val = ((data.get(key) or {}).get("last") or {}).get("rating")
-                if isinstance(rating_val, int) and 100 <= rating_val <= 4000:
-                    self._api_rating_cache[uname] = (str(rating_val), now)
-                    return str(rating_val)
+            rating_val = ((data.get(stat_key) or {}).get("last") or {}).get("rating")
+            elo_str = self._normalize_elo(rating_val)
+            if elo_str:
+                self._api_rating_cache[cache_key] = (elo_str, now)
+                return elo_str
 
-        self._api_rating_cache[uname] = ("", now)
+        self._api_rating_cache[cache_key] = ("", now)
         return ""
+
+    def _resolve_wb_to_me_opp(
+        self,
+        w_name: str,
+        w_rating: str,
+        b_name: str,
+        b_rating: str,
+        is_black: bool | None,
+        known_my_name: str = "",
+        known_opp_name: str = "",
+    ) -> tuple[str, str, str, str]:
+        """White/Black çiftini hem renk (is_black) hem kullanıcı adı doğrulamasıyla (my_*, opp_*) olarak eşleştirir."""
+        wn = self._clean_username(w_name)
+        bn = self._clean_username(b_name)
+        wr = self._normalize_elo(w_rating)
+        br = self._normalize_elo(b_rating)
+
+        km = known_my_name.lower().strip()
+        ko = known_opp_name.lower().strip()
+        wn_l = wn.lower()
+        bn_l = bn.lower()
+
+        if km and wn_l and bn_l and wn_l != bn_l:
+            if km == wn_l:
+                return wn, wr, bn, br
+            if km == bn_l:
+                return bn, br, wn, wr
+        if ko and wn_l and bn_l and wn_l != bn_l:
+            if ko == wn_l:
+                return bn, br, wn, wr
+            if ko == bn_l:
+                return wn, wr, bn, br
+
+        if is_black is True:
+            return bn, br, wn, wr
+        if is_black is False:
+            return wn, wr, bn, br
+        return "", "", "", ""
 
     def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
         res = safe_evaluate(self.page, r"""
         () => {
-            const cleanElo = (val) => {
+            const isVisible = (el) => {
+                if (!el || el.nodeType !== 1) return false;
+                try {
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                } catch (e) {
+                    return false;
+                }
+            };
+
+            const cleanEloStrict = (val) => {
                 if (val === null || val === undefined) return '';
                 const s = String(val).trim();
-                const m = s.match(/^\(?(\d{3,4}\??)\)?$/);
+                const m = s.match(/^\(?\s*(\d{3,4}\??)\s*\)?$/);
                 if (!m) return '';
                 const num = parseInt(m[1], 10);
                 return (num >= 100 && num <= 4000) ? m[1] : '';
+            };
+
+            const stripUserCI = (txt, username) => {
+                if (!txt) return '';
+                if (!username) return txt;
+                const esc = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return txt.replace(new RegExp(esc, 'gi'), ' ');
+            };
+
+            const extractParenElo = (txt, username) => {
+                if (!txt) return '';
+                const cleaned = stripUserCI(txt, username);
+                const m = cleaned.match(/\(\s*(\d{3,4}\??)\s*\)/);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n >= 100 && n <= 4000) return m[1];
+                }
+                return '';
             };
 
             const collectAll = (root) => {
@@ -5866,39 +6052,20 @@ class ChessComAdapter(BaseSiteAdapter):
                 return out;
             };
 
-            const queryDeepFirst = (root, selectors) => {
-                const nodes = collectAll(root);
-                for (const sel of selectors) {
-                    for (const el of nodes) {
-                        try {
-                            if (el.matches && el.matches(sel)) {
-                                const txt = (el.innerText || el.textContent || '').trim();
-                                if (txt) return { el, txt };
-                            }
-                        } catch (e) {}
-                    }
-                }
-                return null;
-            };
-
-            const extractEloFromText = (txt, username) => {
-                if (!txt) return '';
-                let cleaned = txt;
-                if (username) cleaned = cleaned.split(username).join(' ');
-                const paren = cleaned.match(/\(\s*(\d{3,4}\??)\s*\)/);
-                if (paren) {
-                    const n = parseInt(paren[1], 10);
-                    if (n >= 100 && n <= 4000) return paren[1];
-                }
-                const stripped = cleaned
-                    .replace(/\d+:\d+(?:\.\d+)?/g, ' ')
-                    .replace(/[+-]\s*\d+/g, ' ');
-                const standalone = stripped.match(/(?:^|\s)(\d{3,4}\??)(?:\s|$)/);
-                if (standalone) {
-                    const n = parseInt(standalone[1], 10);
-                    if (n >= 100 && n <= 4000) return standalone[1];
-                }
-                return '';
+            const isNoiseRatingClass = (cls) => {
+                const c = (cls || '').toLowerCase();
+                return (
+                    c.includes('diff') ||
+                    c.includes('change') ||
+                    c.includes('delta') ||
+                    c.includes('gain') ||
+                    c.includes('loss') ||
+                    c.includes('history') ||
+                    c.includes('chart') ||
+                    c.includes('icon') ||
+                    c.includes('badge') ||
+                    c.includes('flair')
+                );
             };
 
             const textExcludingNoise = (root) => {
@@ -5912,14 +6079,23 @@ class ChessComAdapter(BaseSiteAdapter):
                         return;
                     }
                     if (node.nodeType !== 1) return;
+                    if (!isVisible(node)) return;
                     const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
                     if (
                         cls.includes('clock') ||
+                        cls.includes('timer') ||
+                        cls.includes('time-') ||
                         cls.includes('captured') ||
                         cls.includes('material') ||
                         cls.includes('score') ||
                         cls.includes('diff') ||
-                        cls.includes('change')
+                        cls.includes('change') ||
+                        cls.includes('delta') ||
+                        cls.includes('flair') ||
+                        cls.includes('badge') ||
+                        cls.includes('streak') ||
+                        cls.includes('trophy') ||
+                        cls.includes('accuracy')
                     ) return;
                     if (node.shadowRoot) {
                         for (const ch of node.shadowRoot.childNodes) walk(ch);
@@ -5930,23 +6106,32 @@ class ChessComAdapter(BaseSiteAdapter):
                 return parts.join(' ');
             };
 
-            const extractFromVue = (root) => {
+            const extractFromVue = (root, expectedName) => {
                 const found = { name: '', rating: '' };
                 if (!root) return found;
+                const expLow = (expectedName || '').toLowerCase().trim();
                 const nodes = collectAll(root).slice(0, 60);
                 for (const el of nodes) {
                     try {
                         const inst = el.__vueParentComponent;
                         const p = inst && inst.props ? inst.props : null;
-                        if (p && typeof p === 'object') {
-                            if (!found.rating && p.rating !== undefined) found.rating = cleanElo(p.rating);
-                            if (!found.rating && p.elo !== undefined) found.rating = cleanElo(p.elo);
-                            if (!found.name && typeof p.username === 'string' && p.username.trim()) found.name = p.username.trim();
-                            for (const subKey of ['user', 'player']) {
-                                const sub = p[subKey];
-                                if (sub && typeof sub === 'object') {
-                                    if (!found.rating && sub.rating !== undefined) found.rating = cleanElo(sub.rating);
-                                    if (!found.name && typeof sub.username === 'string' && sub.username.trim()) found.name = sub.username.trim();
+                        if (!p || typeof p !== 'object') continue;
+                        const cands = [p];
+                        if (p.user && typeof p.user === 'object') cands.push(p.user);
+                        if (p.player && typeof p.player === 'object') cands.push(p.player);
+                        for (const obj of cands) {
+                            const u = typeof obj.username === 'string' ? obj.username.trim() : '';
+                            const r = cleanEloStrict(obj.rating !== undefined ? obj.rating : obj.elo);
+                            if (expLow) {
+                                if (u && u.toLowerCase() === expLow) {
+                                    if (!found.name) found.name = u;
+                                    if (r && !found.rating) found.rating = r;
+                                }
+                            } else if (u && r) {
+                                const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                                if (cls.includes('tagline') || cls.includes('user-block') || cls.includes('player-row')) {
+                                    found.name = u;
+                                    found.rating = r;
                                 }
                             }
                         }
@@ -5961,9 +6146,8 @@ class ChessComAdapter(BaseSiteAdapter):
                 const nodes = collectAll(root);
                 let name = '';
 
-                // 1) En temiz kullanıcı adı kaynağı: /member/<username> bağlantısı
                 for (const el of nodes) {
-                    if (el.tagName === 'A' && el.getAttribute) {
+                    if (el.tagName === 'A' && el.getAttribute && isVisible(el)) {
                         const href = el.getAttribute('href') || '';
                         const mm = href.match(/\/member\/([A-Za-z0-9_-]{2,40})/);
                         if (mm) {
@@ -5973,70 +6157,87 @@ class ChessComAdapter(BaseSiteAdapter):
                     }
                 }
 
-                const nameHit = queryDeepFirst(root, [
+                const nameSels = [
                     '[data-test-element="user-tagline-username"]',
                     '[data-cy="user-tagline-username"]',
                     '.cc-user-username-component',
                     '.user-username-component',
                     '.user-tagline-username',
                     'a.user-username-link',
-                    'a[href*="/member/"]',
-                    '[class*="username"]'
-                ]);
-                if (!name && nameHit) {
-                    name = nameHit.txt.split('\n')[0].trim();
+                    'a[href*="/member/"]'
+                ];
+                let nameEl = null;
+                for (const sel of nameSels) {
+                    for (const el of nodes) {
+                        try {
+                            if (el.matches && el.matches(sel) && isVisible(el)) {
+                                const txt = (el.innerText || el.textContent || '').trim();
+                                if (txt) {
+                                    nameEl = el;
+                                    if (!name) name = txt.split('\n')[0].trim();
+                                    break;
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                    if (nameEl) break;
                 }
 
                 let rating = '';
-                const ratingHit = queryDeepFirst(root, [
+                const ratingSels = [
                     '[data-test-element="user-tagline-rating"]',
                     '[data-cy="user-tagline-rating"]',
-                    '[data-test-element*="rating"]',
-                    '[data-cy*="rating"]',
                     '.user-tagline-rating',
+                    'cc-user-rating',
+                    '.cc-user-rating-component',
                     '.cc-user-rating-default',
                     '.cc-user-rating-white',
                     '.cc-user-rating-black',
                     '.cc-user-rating-grey',
-                    '.cc-user-rating-component',
-                    'cc-user-rating',
-                    '[class*="user-rating"]',
                     '[class*="tagline-rating"]',
-                    '[class*="player-rating"]',
-                    '[class*="rating"]'
-                ]);
-                if (ratingHit) {
-                    const m = ratingHit.txt.match(/(\d{3,4}\??)/);
-                    if (m) rating = cleanElo(m[1]);
+                    '[class*="user-rating"]'
+                ];
+                for (const sel of ratingSels) {
+                    for (const el of nodes) {
+                        try {
+                            if (!el.matches || !el.matches(sel) || !isVisible(el)) continue;
+                            const cls = typeof el.className === 'string' ? el.className : '';
+                            if (isNoiseRatingClass(cls)) continue;
+                            const rawTxt = (el.innerText || el.textContent || '').trim();
+                            if (!rawTxt) continue;
+                            let cand = cleanEloStrict(rawTxt);
+                            if (!cand) {
+                                cand = extractParenElo(rawTxt, name);
+                            }
+                            if (cand) {
+                                rating = cand;
+                                break;
+                            }
+                        } catch (e) {}
+                    }
+                    if (rating) break;
                 }
 
                 if (!rating) {
                     const tagline = root.querySelector(
-                        '.user-tagline-component, .player-tagline, .cc-user-block-component, .player-row-username, [class*="tagline"]'
+                        '.user-tagline-component, .player-tagline, .cc-user-block-component, .player-row-username'
                     );
-                    if (tagline) {
-                        rating = extractEloFromText(textExcludingNoise(tagline), name);
+                    if (tagline && isVisible(tagline)) {
+                        rating = extractParenElo(textExcludingNoise(tagline), name);
                     }
                 }
-                if (!rating && nameHit && nameHit.el && nameHit.el.parentElement) {
-                    rating = extractEloFromText(textExcludingNoise(nameHit.el.parentElement), name);
-                    if (!rating && nameHit.el.parentElement.parentElement) {
-                        rating = extractEloFromText(textExcludingNoise(nameHit.el.parentElement.parentElement), name);
-                    }
-                }
-                if (!rating) {
-                    rating = extractEloFromText(textExcludingNoise(root), name);
+                if (!rating && nameEl && nameEl.parentElement) {
+                    rating = extractParenElo(textExcludingNoise(nameEl.parentElement), name);
                 }
 
-                // Vue 3 bileşen props yedeği
                 if (!name || !rating) {
-                    const vueInfo = extractFromVue(root);
+                    const vueInfo = extractFromVue(root, name);
                     if (!name && vueInfo.name) name = vueInfo.name;
                     if (!rating && vueInfo.rating) rating = vueInfo.rating;
                 }
 
-                if (rating && name.includes('(' + rating + ')')) {
-                    name = name.replace('(' + rating + ')', '').trim();
+                if (rating && name) {
+                    name = name.replace(new RegExp('\\(\\s*' + rating.replace('?', '\\?') + '\\s*\\)', 'g'), '').trim();
                 }
                 return { name, rating };
             };
@@ -6044,7 +6245,7 @@ class ChessComAdapter(BaseSiteAdapter):
             const pickVisible = (sels) => {
                 for (const s of sels) {
                     const el = document.querySelector(s);
-                    if (el) {
+                    if (el && isVisible(el)) {
                         const r = el.getBoundingClientRect();
                         if (r.width > 40 && r.height > 10 && (el.innerText || el.textContent || '').trim()) {
                             return el;
@@ -6071,7 +6272,6 @@ class ChessComAdapter(BaseSiteAdapter):
                 '.board-layout-top'
             ]);
 
-            // Tahtanın üstünde ve altında konuma göre oyuncu satırlarını bul
             if (!botRoot || !topRoot) {
                 const board = document.querySelector('wc-chess-board, chess-board');
                 if (board) {
@@ -6080,6 +6280,7 @@ class ChessComAdapter(BaseSiteAdapter):
                     const cands = Array.from(document.querySelectorAll(
                         '.player-component, .player-row-wrapper, .player-tagline, .cc-user-block-component, [class*="player-top"], [class*="player-bottom"]'
                     )).filter(el => {
+                        if (!isVisible(el)) return false;
                         const r = el.getBoundingClientRect();
                         return r.width > 80 && r.height > 15 && r.height < 140 && r.left < br.right + 40;
                     });
@@ -6095,7 +6296,6 @@ class ChessComAdapter(BaseSiteAdapter):
             let me = readPlayer(botRoot);
             let opp = readPlayer(topRoot);
 
-            // Tahta bileşeninden (game.getHeaders) WhiteElo / BlackElo yedeği
             let hdr = null;
             try {
                 const b = document.querySelector('wc-chess-board, chess-board');
@@ -6104,14 +6304,14 @@ class ChessComAdapter(BaseSiteAdapter):
                 }
             } catch (e) {}
 
-            // Sohbet / sistem mesajı yedeği: "UserA (1120) vs UserB (1105)"
             let chatMatch = null;
             try {
                 const chatArea = document.querySelector('.chat-room-component, .game-chat-component, .chat-scroll-area-component, [class*="chat"]');
                 if (chatArea) {
-                    const ctxt = (chatArea.innerText || '').slice(0, 1500);
-                    const m = ctxt.match(/([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)\s*vs\.?\s*([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)/i);
-                    if (m) {
+                    const ctxt = (chatArea.innerText || '').slice(-2500);
+                    const reAll = /([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)\s*vs\.?\s*([A-Za-z0-9_-]{2,30})\s*\((\d{3,4}\??)\)/gi;
+                    let m;
+                    while ((m = reAll.exec(ctxt)) !== null) {
                         chatMatch = { p1: m[1], r1: m[2], p2: m[3], r2: m[4] };
                     }
                 }
@@ -6126,91 +6326,130 @@ class ChessComAdapter(BaseSiteAdapter):
                     White: hdr.White || '',
                     Black: hdr.Black || '',
                     WhiteElo: hdr.WhiteElo || '',
-                    BlackElo: hdr.BlackElo || ''
+                    BlackElo: hdr.BlackElo || '',
+                    TimeControl: hdr.TimeControl || ''
                 } : null,
                 chatMatch
             };
         }
         """, default=None)
 
+        dom_my_name = ""
+        dom_my_rating = ""
+        dom_opp_name = ""
+        dom_opp_rating = ""
+        hdr = None
+        cm = None
+
+        if isinstance(res, dict):
+            dom_my_name = self._clean_username(str(res.get("my_name") or ""))
+            dom_my_rating = self._normalize_elo(res.get("my_rating"))
+            dom_opp_name = self._clean_username(str(res.get("opp_name") or ""))
+            dom_opp_rating = self._normalize_elo(res.get("opp_rating"))
+            hdr = res.get("headers") if isinstance(res.get("headers"), dict) else None
+            cm = res.get("chatMatch") if isinstance(res.get("chatMatch"), dict) else None
+
+        hint_my_name = dom_my_name or (self.username.strip() if (self.username and "@" not in self.username) else "")
+        hint_opp_name = dom_opp_name
+
         my_name = ""
         my_rating = ""
         opp_name = ""
         opp_rating = ""
+        detected_tc = ""
 
-        # Katman 1: DOM + Shadow DOM + Vue props
-        if isinstance(res, dict):
-            my_name = self._clean_username(str(res.get("my_name") or ""))
-            my_rating = str(res.get("my_rating") or "").strip()
-            opp_name = self._clean_username(str(res.get("opp_name") or ""))
-            opp_rating = str(res.get("opp_rating") or "").strip()
+        def apply_pair(mn: str, mr: str, on: str, or_: str):
+            nonlocal my_name, my_rating, opp_name, opp_rating
+            if not my_name and mn:
+                my_name = mn
+            if not my_rating and mr:
+                my_rating = mr
+            if not opp_name and on:
+                opp_name = on
+            if not opp_rating and or_:
+                opp_rating = or_
 
-            # Katman 2: board.game.getHeaders()
-            hdr = res.get("headers")
-            if isinstance(hdr, dict) and is_black is not None:
-                h_my_name = self._clean_username(str(hdr.get("Black" if is_black else "White") or ""))
-                h_opp_name = self._clean_username(str(hdr.get("White" if is_black else "Black") or ""))
-                h_my_elo = str(hdr.get("BlackElo" if is_black else "WhiteElo") or "").strip()
-                h_opp_elo = str(hdr.get("WhiteElo" if is_black else "BlackElo") or "").strip()
-                if not my_name and h_my_name and h_my_name != "?":
-                    my_name = h_my_name
-                if not opp_name and h_opp_name and h_opp_name != "?":
-                    opp_name = h_opp_name
-                if not my_rating and re.match(r"^\d{3,4}\??$", h_my_elo):
-                    my_rating = h_my_elo
-                if not opp_rating and re.match(r"^\d{3,4}\??$", h_opp_elo):
-                    opp_rating = h_opp_elo
+        # Katman 1 (En Güvenilir): Canlı tahta bileşeni PGN başlıkları (board.game.getHeaders())
+        if hdr:
+            if hdr.get("TimeControl"):
+                detected_tc = self._infer_time_class(str(hdr.get("TimeControl"))) or detected_tc
+            mn, mr, on, or_ = self._resolve_wb_to_me_opp(
+                str(hdr.get("White") or ""),
+                str(hdr.get("WhiteElo") or ""),
+                str(hdr.get("Black") or ""),
+                str(hdr.get("BlackElo") or ""),
+                is_black,
+                hint_my_name,
+                hint_opp_name,
+            )
+            apply_pair(mn, mr, on, or_)
 
-            # Katman 2b: Sohbet sistem mesajı (White (Elo) vs Black (Elo))
-            cm = res.get("chatMatch")
-            if isinstance(cm, dict) and is_black is not None:
-                c_my_n = cm.get("p2" if is_black else "p1", "")
-                c_my_r = cm.get("r2" if is_black else "r1", "")
-                c_op_n = cm.get("p1" if is_black else "p2", "")
-                c_op_r = cm.get("r1" if is_black else "r2", "")
-                if not my_name and c_my_n:
-                    my_name = c_my_n
-                if not opp_name and c_op_n:
-                    opp_name = c_op_n
-                if not my_rating and c_my_r:
-                    my_rating = c_my_r
-                if not opp_rating and c_op_r:
-                    opp_rating = c_op_r
+        # Katman 2 (Çok Güvenilir): Aktif game_id'ye ait WebSocket veya /callback/live/game/<id> verisi
+        cur_game_id = ""
+        try:
+            cur_game_id = self._extract_game_id_from_url(self.page.url or "")
+        except Exception:
+            cur_game_id = ""
 
-        # Katman 3: WebSocket / HTTP pasif dinleyicisi
-        ws = self._ws_game_info
-        if ws:
-            if not my_name:
-                my_name = ws.get("bottom_name") or (ws.get("black_name" if is_black else "white_name") if is_black is not None else "") or ""
-            if not my_rating:
-                my_rating = ws.get("bottom_rating") or (ws.get("black_rating" if is_black else "white_rating") if is_black is not None else "") or ""
-            if not opp_name:
-                opp_name = ws.get("top_name") or (ws.get("white_name" if is_black else "black_name") if is_black is not None else "") or ""
-            if not opp_rating:
-                opp_rating = ws.get("top_rating") or (ws.get("white_rating" if is_black else "black_rating") if is_black is not None else "") or ""
+        if cur_game_id:
+            ws_bucket = self._ws_games_by_id.get(cur_game_id)
+            if isinstance(ws_bucket, dict):
+                if ws_bucket.get("time_class"):
+                    detected_tc = ws_bucket["time_class"]
+                mn, mr, on, or_ = self._resolve_wb_to_me_opp(
+                    ws_bucket.get("white_name", ""),
+                    ws_bucket.get("white_rating", ""),
+                    ws_bucket.get("black_name", ""),
+                    ws_bucket.get("black_rating", ""),
+                    is_black,
+                    my_name or hint_my_name,
+                    opp_name or hint_opp_name,
+                )
+                apply_pair(mn, mr, on, or_)
 
-        # Katman 4: Aynı oturum içinden /callback/live/game/<id> JSON sorgusu
-        if not (my_name and my_rating and opp_name and opp_rating):
-            cb = self._fetch_chesscom_game_callback()
-            if cb:
-                if not my_name:
-                    my_name = cb.get("bottom_name") or (cb.get("black_name" if is_black else "white_name") if is_black is not None else "") or ""
-                if not my_rating:
-                    my_rating = cb.get("bottom_rating") or (cb.get("black_rating" if is_black else "white_rating") if is_black is not None else "") or ""
-                if not opp_name:
-                    opp_name = cb.get("top_name") or (cb.get("white_name" if is_black else "black_name") if is_black is not None else "") or ""
-                if not opp_rating:
-                    opp_rating = cb.get("top_rating") or (cb.get("white_rating" if is_black else "black_rating") if is_black is not None else "") or ""
+            if not (my_name and my_rating and opp_name and opp_rating):
+                cb = self._fetch_chesscom_game_callback()
+                if cb:
+                    if cb.get("time_class"):
+                        detected_tc = cb["time_class"]
+                    mn, mr, on, or_ = self._resolve_wb_to_me_opp(
+                        cb.get("white_name", ""),
+                        cb.get("white_rating", ""),
+                        cb.get("black_name", ""),
+                        cb.get("black_rating", ""),
+                        is_black,
+                        my_name or hint_my_name,
+                        opp_name or hint_opp_name,
+                    )
+                    apply_pair(mn, mr, on, or_)
 
-        # Kullanıcı adımız hâlâ boşsa CHESS_USERNAME (e-posta değilse) yedeğini kullan
+        # Katman 3: Doğrudan görünür DOM oyuncu çubukları (#board-layout-player-bottom / top)
+        apply_pair(dom_my_name, dom_my_rating, dom_opp_name, dom_opp_rating)
+
+        # Katman 4: Sohbet sistem mesajı (en son "White (Elo) vs Black (Elo)" satırı)
+        if cm and not (my_rating and opp_rating):
+            mn, mr, on, or_ = self._resolve_wb_to_me_opp(
+                str(cm.get("p1") or ""),
+                str(cm.get("r1") or ""),
+                str(cm.get("p2") or ""),
+                str(cm.get("r2") or ""),
+                is_black,
+                my_name or hint_my_name,
+                opp_name or hint_opp_name,
+            )
+            apply_pair(mn, mr, on, or_)
+
         if not my_name and self.username and "@" not in self.username:
             my_name = self.username.strip()
 
-        # Katman 5: Hâlâ Elo boşsa Chess.com herkese açık istatistik API'sinden tamamla
+        if detected_tc:
+            self._detected_time_class = detected_tc
+
+        # Katman 5 (Son Çare): Hâlâ Elo boşsa yalnızca mevcut maçın zaman kategorisi için Chess.com Stats API'sine sor
         if my_name and not my_rating:
-            my_rating = self._fetch_chesscom_api_rating(my_name)
+            my_rating = self._fetch_chesscom_api_rating(my_name, detected_tc)
         if opp_name and not opp_rating:
-            opp_rating = self._fetch_chesscom_api_rating(opp_name)
+            opp_rating = self._fetch_chesscom_api_rating(opp_name, detected_tc)
 
         return {
             "my_name": my_name,
@@ -6910,39 +7149,68 @@ class LichessAdapter(BaseSiteAdapter):
     def get_players_info(self, is_black: bool | None = None) -> dict[str, str]:
         res = safe_evaluate(self.page, r"""
         () => {
-            const readUser = (sel) => {
-                const root = document.querySelector(sel);
+            const cleanElo = (val) => {
+                const s = String(val || '').trim();
+                const m = s.match(/^(\d{3,4}\??)/);
+                if (!m) return '';
+                const n = parseInt(m[1], 10);
+                return (n >= 100 && n <= 4000) ? m[1] : '';
+            };
+            const readUser = (sels) => {
+                let root = null;
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el) { root = el; break; }
+                }
                 if (!root) return { name: '', rating: '' };
-                let rating = '';
-                const rEl = root.querySelector('rating');
-                if (rEl && (rEl.innerText || rEl.textContent || '').trim()) {
-                    const m = (rEl.innerText || rEl.textContent).trim().match(/(\d{3,4}\??)/);
-                    if (m) rating = m[1];
-                }
-                if (!rating) {
-                    const rawTxt = (root.innerText || root.textContent || '').replace(/\d+:\d+(?:\.\d+)?/g, ' ');
-                    const m = rawTxt.match(/(?:^|\s)(\d{3,4}\??)(?:\s|$)/);
-                    if (m) rating = m[1];
-                }
+
                 let name = '';
                 const link = root.querySelector('.user-link, a[href*="/@/"]');
                 if (link) {
-                    const clone = link.cloneNode(true);
-                    clone.querySelectorAll('rating, .utitle, i').forEach(el => el.remove());
-                    name = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                    const href = link.getAttribute('href') || '';
+                    const hm = href.match(/\/@\/([A-Za-z0-9_-]{2,40})/);
+                    if (hm) {
+                        name = hm[1];
+                    } else {
+                        const clone = link.cloneNode(true);
+                        clone.querySelectorAll('rating, .utitle, i, .rp, .diff, good, bad').forEach(el => el.remove());
+                        name = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                    }
                 }
                 if (!name) {
                     const clone = root.cloneNode(true);
-                    clone.querySelectorAll('rating, .utitle, i, .rp, .diff').forEach(el => el.remove());
+                    clone.querySelectorAll('rating, .utitle, i, .rp, .diff, good, bad').forEach(el => el.remove());
                     name = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                }
+
+                let rating = '';
+                const rEl = root.querySelector('rating');
+                if (rEl) {
+                    const rClone = rEl.cloneNode(true);
+                    rClone.querySelectorAll('.rp, .diff, good, bad, span').forEach(el => {
+                        const t = (el.textContent || '').trim();
+                        if (/^[+-]\d+/.test(t)) el.remove();
+                    });
+                    rating = cleanElo(rClone.textContent || '');
+                }
+                if (!rating) {
+                    let rawTxt = (root.innerText || root.textContent || '')
+                        .replace(/\d+:\d+(?:\.\d+)?/g, ' ')
+                        .replace(/[+-]\s*\d+/g, ' ');
+                    if (name) {
+                        const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        rawTxt = rawTxt.replace(new RegExp(esc, 'gi'), ' ');
+                    }
+                    const m = rawTxt.match(/(?:^|\s)(\d{3,4}\??)(?:\s|$)/);
+                    if (m) rating = cleanElo(m[1]);
                 }
                 if (rating && name.endsWith(rating)) {
                     name = name.slice(0, -rating.length).trim();
                 }
                 return { name, rating };
             };
-            const me = readUser('.round__app .ruser-bottom, .ruser-bottom');
-            const opp = readUser('.round__app .ruser-top, .ruser-top');
+            const me = readUser(['.round__app .ruser-bottom', '.ruser-bottom']);
+            const opp = readUser(['.round__app .ruser-top', '.ruser-top']);
             return {
                 my_name: me.name,
                 my_rating: me.rating,
@@ -7045,7 +7313,10 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         game_url=game_url,
         eval_white_pct=50.0,
         eval_text="0.0",
-        **players_info,
+        my_name=players_info.get("my_name", ""),
+        my_rating=players_info.get("my_rating", ""),
+        opp_name=players_info.get("opp_name", ""),
+        opp_rating=players_info.get("opp_rating", ""),
     )
     DASHBOARD.update_board(board, orientation)
 
