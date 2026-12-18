@@ -12,6 +12,9 @@ import threading
 import traceback
 import base64
 import gzip
+import hashlib
+import hmac
+import datetime
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,7 +67,448 @@ SERVEO_SUBDOMAIN = (os.getenv("SERVEO_SUBDOMAIN") or "").strip()
 CF_TUNNEL_TOKEN = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
 CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
 FCM_SERVICE_ACCOUNT_JSON = (os.getenv("FCM_SERVICE_ACCOUNT_JSON") or "").strip()
-FCM_TOPIC = (os.getenv("FCM_TOPIC") or "chess_bot_results").strip()
+WORKER_URL = (os.getenv("WORKER_URL") or "").strip().rstrip("/")
+
+
+def sanitize_account_id(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    s = re.sub(r"[^a-z0-9_-]", "", s)[:28].strip("_-")
+    if not s or s == "default":
+        return ""
+    return s
+
+
+ACCOUNT_ID = sanitize_account_id(os.getenv("ACCOUNT_ID") or "")
+CREDS_BLOB = (os.getenv("CREDS_BLOB") or "").strip()
+LIVE_JSON_FILENAME = f"live_{ACCOUNT_ID}.json" if ACCOUNT_ID else "live.json"
+_raw_fcm_topic = (os.getenv("FCM_TOPIC") or "").strip()
+if _raw_fcm_topic:
+    FCM_TOPIC = _raw_fcm_topic
+elif ACCOUNT_ID:
+    FCM_TOPIC = f"chess_bot_{ACCOUNT_ID}"
+else:
+    FCM_TOPIC = "chess_bot_results"
+
+
+class AccountAuthError(RuntimeError):
+    """Kullanıcının girdiği hesap/giriş bilgilerinden kaynaklanan hata."""
+
+    def __init__(self, code: str, message: str, site: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.user_message = message
+        self.site = site or SITE
+
+
+def decrypt_creds_blob(blob: str, password: str) -> dict:
+    """Hesap sekmesinden AES-256-CBC + HMAC-SHA256 ile şifrelenip gönderilen kullanıcı bilgilerini çözer."""
+    s = (blob or "").strip()
+    if not s:
+        return {}
+    if not password:
+        raise AccountAuthError(
+            "MISSING_PANEL_TOKEN",
+            "Hesap bilgilerini çözmek için advanced-chess deposunda PANEL_TOKEN tanımlı olmalıdır.",
+        )
+    try:
+        env = json.loads(base64.b64decode("".join(s.split())).decode("utf-8"))
+        if not isinstance(env, dict) or env.get("v") != 1:
+            raise ValueError("Geçersiz şifre paketi sürümü")
+        salt = base64.b64decode(env["s"])
+        iv = base64.b64decode(env["i"])
+        ct = base64.b64decode(env["c"])
+        mac = base64.b64decode(env["m"])
+        iters = max(1000, min(600000, int(env.get("it") or 100000)))
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, dklen=64)
+        enc_key, mac_key = dk[:32], dk[32:]
+        expected_mac = hmac.new(mac_key, salt + iv + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, expected_mac):
+            raise ValueError("MAC doğrulaması başarısız")
+        proc = subprocess.run(
+            ["openssl", "enc", "-aes-256-cbc", "-d", "-K", enc_key.hex(), "-iv", iv.hex()],
+            input=ct,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+        return parsed if isinstance(parsed, (dict, list)) else {}
+    except AccountAuthError:
+        raise
+    except Exception:
+        raise AccountAuthError(
+            "DECRYPT_ERROR",
+            "Hesap bilgileri çözülemedi! Uygulamadaki PANEL_TOKEN ile depodaki PANEL_TOKEN aynı olmalıdır.",
+        )
+
+
+PUBLIC_SAFE_MODE = (os.getenv("PUBLIC_SAFE_MODE") or "true").strip().lower() == "true"
+PRIVATE_VIEW = (os.getenv("PRIVATE_VIEW") or ("true" if PUBLIC_SAFE_MODE else "false")).strip().lower() == "true"
+try:
+    WEEKLY_GAME_LIMIT = max(0, int((os.getenv("WEEKLY_GAME_LIMIT") or "10").strip()))
+except ValueError:
+    WEEKLY_GAME_LIMIT = 10
+QUOTA_EXEMPT_ACCOUNTS = {
+    x.strip().lower()
+    for x in (os.getenv("QUOTA_EXEMPT_ACCOUNTS") or "").split(",")
+    if x.strip()
+}
+QUOTA_FILE_NAME = (os.getenv("QUOTA_FILE_NAME") or "quota_ledger.json").strip()
+
+
+class QuotaExceededError(AccountAuthError):
+    """Haftalık oyun limiti aşıldığında fırlatılır."""
+
+    def __init__(self, message: str, site: str = "", used: int = 0, limit: int = 10):
+        super().__init__("WEEKLY_QUOTA_EXCEEDED", message, site=site or SITE)
+        self.used = used
+        self.limit = limit
+
+
+def encrypt_json_blob(payload_obj, password: str) -> str:
+    """JSON verisini PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SHA256 ile şifreler (decrypt_creds_blob ile tam uyumlu)."""
+    if not password:
+        return ""
+    plain = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    salt = os.urandom(16)
+    iv = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000, dklen=64)
+    enc_key, mac_key = dk[:32], dk[32:]
+    proc = subprocess.run(
+        ["openssl", "enc", "-aes-256-cbc", "-e", "-K", enc_key.hex(), "-iv", iv.hex()],
+        input=plain,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    ct = proc.stdout
+    mac = hmac.new(mac_key, salt + iv + ct, hashlib.sha256).digest()
+    env = {
+        "v": 1,
+        "s": base64.b64encode(salt).decode("ascii"),
+        "i": base64.b64encode(iv).decode("ascii"),
+        "c": base64.b64encode(ct).decode("ascii"),
+        "m": base64.b64encode(mac).decode("ascii"),
+    }
+    return base64.b64encode(json.dumps(env, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+def save_debug_screenshot(page, filename: str):
+    """Public Güvenli Mod kapalıysa hata ekran görüntüsü alır; Public modda sızıntıyı önlemek için almaz."""
+    if PUBLIC_SAFE_MODE:
+        return
+    try:
+        page.screenshot(path=filename)
+    except Exception:
+        pass
+
+
+class WeeklyQuotaManager:
+    """Satranç hesabı, uygulama hesabı, cihaz ve IP bazında haftalık 10 maç sınırını sunucu tarafında zorunlu kılar."""
+
+    def __init__(self):
+        self.limit: int = WEEKLY_GAME_LIMIT
+        self.used: int = 0
+        self.remaining: int = self.limit if self.limit > 0 else 999
+        self.exempt: bool = False
+        self._keys: dict[str, str] = {}
+        self._raw: dict[str, str] = {"account_id": "default", "site": SITE, "chess_user": "", "ip": "", "dev": ""}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _current_week_key() -> str:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        iso = now.isocalendar()
+        return f"{iso[0]}-W{iso[1]:02d}"
+
+    @staticmethod
+    def _recent_weeks() -> set[str]:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        prev = now - datetime.timedelta(days=7)
+        i1, i2 = now.isocalendar(), prev.isocalendar()
+        return {f"{i1[0]}-W{i1[1]:02d}", f"{i2[0]}-W{i2[1]:02d}"}
+
+    @staticmethod
+    def _hash_id(kind: str, value: str, week_key: str) -> str:
+        secret = (PANEL_TOKEN_ENV or PANEL_PAT or "chess_quota_salt_v1").encode("utf-8")
+        msg = f"q1|{kind}|{value.strip().lower()}|{week_key}".encode("utf-8")
+        digest = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:20]
+        return f"{kind}:{digest}"
+
+    def _is_exempt(self, account_id: str, chess_user: str) -> bool:
+        if self.limit <= 0:
+            return True
+        if not QUOTA_EXEMPT_ACCOUNTS:
+            return False
+        if (account_id or "default").strip().lower() in QUOTA_EXEMPT_ACCOUNTS:
+            return True
+        if chess_user and chess_user.strip().lower() in QUOTA_EXEMPT_ACCOUNTS:
+            return True
+        return False
+
+    def configure_identities(
+        self,
+        site_key: str,
+        account_id: str = "",
+        chess_user: str = "",
+        client_ip: str = "",
+        device_id: str = "",
+    ):
+        wk = self._current_week_key()
+        acc_clean = (account_id or "default").strip().lower()
+        cu_clean = (chess_user or "").strip().lower()
+        ip_clean = (client_ip or "").strip().lower()
+        dev_clean = (device_id or "").strip().lower()
+        sk = "lichess" if "lichess" in (site_key or "").lower() else "chesscom"
+
+        with self._lock:
+            self.exempt = self._is_exempt(acc_clean, cu_clean)
+            if site_key:
+                self._raw["site"] = site_key
+            if acc_clean:
+                self._raw["account_id"] = acc_clean
+                self._keys["acct"] = self._hash_id("acct", acc_clean, wk)
+            if cu_clean and cu_clean not in ("?", "guest", "anonymous", "rakip", "opponent"):
+                self._raw["chess_user"] = cu_clean
+            if ip_clean and len(ip_clean) >= 7:
+                self._raw["ip"] = ip_clean
+            if dev_clean and len(dev_clean) >= 6:
+                self._raw["dev"] = dev_clean
+            if cu_clean and cu_clean not in ("?", "guest", "anonymous", "rakip", "opponent"):
+                self._keys["chess"] = self._hash_id("chess", f"{sk}:{cu_clean}", wk)
+            if ip_clean and len(ip_clean) >= 7:
+                self._keys["ip"] = self._hash_id("ip", ip_clean, wk)
+            if dev_clean and len(dev_clean) >= 6:
+                self._keys["dev"] = self._hash_id("dev", dev_clean, wk)
+
+    def _github_api_info(self):
+        if not PANEL_REPO or not PANEL_PAT or "/" not in PANEL_REPO:
+            return None, None
+        clean_repo = PANEL_REPO.strip().strip("/")
+        owner, repo_name = clean_repo.split("/", 1)
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{QUOTA_FILE_NAME}"
+        headers = {
+            "Authorization": f"Bearer {PANEL_PAT}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "chess-bot-quota",
+            "Content-Type": "application/json",
+        }
+        return api_url, headers
+
+    def _fetch_ledger(self) -> tuple[dict, str | None]:
+        api_url, headers = self._github_api_info()
+        if not api_url:
+            return {"weeks": {}}, None
+        try:
+            req = urllib.request.Request(f"{api_url}?ref={PANEL_BRANCH}", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+                sha = obj.get("sha")
+                raw = base64.b64decode("".join(str(obj.get("content") or "").split())).decode("utf-8")
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    data = {"weeks": {}}
+                if not isinstance(data.get("weeks"), dict):
+                    data["weeks"] = {}
+                return data, sha
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                return {"weeks": {}}, None
+        except Exception:
+            pass
+        return {"weeks": {}}, None
+
+    def _worker_post(self, path: str, payload: dict) -> dict | None:
+        if not WORKER_URL or not PANEL_TOKEN_ENV:
+            return None
+        try:
+            req = urllib.request.Request(
+                f"{WORKER_URL}{path}",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Internal-Secret": PANEL_TOKEN_ENV,
+                    "User-Agent": "chess-bot-worker-client",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if 200 <= resp.status < 300:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return data if isinstance(data, dict) else None
+        except Exception as e:
+            print(f"[!] Worker kota isteği ({path}) hatası: {e}", flush=True)
+        return None
+
+    def check_and_enforce(self, requested_games: int) -> int:
+        """Haftalık limiti denetler; kalan hak 0 ise QuotaExceededError fırlatır, yoksa izin verilen maç sayısını döner."""
+        with self._lock:
+            raw_snap = dict(self._raw)
+            local_exempt = self.exempt or self.limit <= 0
+            keys_snap = dict(self._keys)
+
+        if WORKER_URL and PANEL_TOKEN_ENV:
+            wres = self._worker_post("/internal/quota/check", {**raw_snap, "requested_games": requested_games})
+            if wres and wres.get("ok"):
+                w_exempt = bool(wres.get("exempt"))
+                w_used = int(wres.get("used") or 0)
+                w_limit = int(wres.get("limit") or self.limit)
+                w_rem = int(wres.get("remaining") or 0)
+                w_allowed = int(wres.get("allowedGames") or 0)
+                w_hit = str(wres.get("hitReason") or "bu hesap")
+                with self._lock:
+                    self.exempt = w_exempt
+                    self.limit = w_limit
+                    self.used = w_used
+                    self.remaining = 50 if w_exempt else w_rem
+                if w_exempt or w_limit <= 0:
+                    return max(1, requested_games)
+                if w_rem <= 0:
+                    raise QuotaExceededError(
+                        f"Haftalık {w_limit} oyun limitine ulaşıldı ({w_hit}: {w_used}/{w_limit}). Limit her Pazartesi sıfırlanır.",
+                        site=SITE,
+                        used=w_used,
+                        limit=w_limit,
+                    )
+                return max(1, min(requested_games, w_allowed or w_rem))
+
+        if local_exempt:
+            with self._lock:
+                self.used = 0
+                self.remaining = 50
+            return max(1, requested_games)
+
+        wk = self._current_week_key()
+        ledger, _ = self._fetch_ledger()
+        week_map = ledger.get("weeks", {}).get(wk, {})
+        if not isinstance(week_map, dict):
+            week_map = {}
+
+        max_used = 0
+        hit_reason = ""
+        reason_labels = {
+            "chess": "bu satranç hesabı",
+            "acct": "bu uygulama hesabı",
+            "ip": "bu internet bağlantısı (IP)",
+            "dev": "bu cihaz",
+        }
+        for kind, hkey in keys_snap.items():
+            cnt = int(week_map.get(hkey) or 0)
+            if cnt > max_used:
+                max_used = cnt
+                hit_reason = reason_labels.get(kind, "bu hesap")
+
+        rem = max(0, self.limit - max_used)
+        with self._lock:
+            self.used = max_used
+            self.remaining = rem
+
+        if rem <= 0:
+            raise QuotaExceededError(
+                f"Haftalık {self.limit} oyun limitine ulaşıldı ({hit_reason}: {max_used}/{self.limit}). Limit her Pazartesi sıfırlanır.",
+                site=SITE,
+                used=max_used,
+                limit=self.limit,
+            )
+        return max(1, min(requested_games, rem))
+
+    def record_game_played(self) -> tuple[int, int]:
+        """Tamamlanan bir maçı tüm aktif kimlik (satranç hesabı, uygulama hesabı, cihaz, IP) sayaçlarına +1 yazar."""
+        with self._lock:
+            raw_snap = dict(self._raw)
+            local_exempt = self.exempt or self.limit <= 0
+            keys_snap = dict(self._keys)
+
+        if WORKER_URL and PANEL_TOKEN_ENV:
+            wres = self._worker_post("/internal/quota/record", raw_snap)
+            if wres and wres.get("ok"):
+                w_exempt = bool(wres.get("exempt"))
+                w_used = int(wres.get("used") or 0)
+                w_limit = int(wres.get("limit") or self.limit)
+                w_rem = int(wres.get("remaining") or 0)
+                with self._lock:
+                    self.exempt = w_exempt
+                    self.limit = w_limit
+                    self.used = w_used
+                    self.remaining = 50 if w_exempt else w_rem
+                return (0, 50) if w_exempt else (w_used, w_rem)
+
+        if local_exempt:
+            return 0, 50
+
+        if not keys_snap:
+            return self.used, self.remaining
+
+        api_url, headers = self._github_api_info()
+        if not api_url:
+            with self._lock:
+                self.used += 1
+                self.remaining = max(0, self.limit - self.used)
+                return self.used, self.remaining
+
+        wk = self._current_week_key()
+        keep_weeks = self._recent_weeks()
+        max_used = self.used + 1
+
+        for attempt in range(1, 6):
+            ledger, sha = self._fetch_ledger()
+            weeks = ledger.get("weeks")
+            if not isinstance(weeks, dict):
+                weeks = {}
+            # Eski haftaları temizle
+            weeks = {k: v for k, v in weeks.items() if k in keep_weeks and isinstance(v, dict)}
+            cur_map = weeks.setdefault(wk, {})
+
+            local_max = 0
+            for hkey in keys_snap.values():
+                nv = int(cur_map.get(hkey) or 0) + 1
+                cur_map[hkey] = nv
+                if nv > local_max:
+                    local_max = nv
+
+            payload = {"updated_at": int(time.time()), "weeks": weeks}
+            encoded = base64.b64encode(
+                (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            ).decode("ascii")
+            body = {
+                "message": "chore: haftalık kota güncelle",
+                "content": encoded,
+                "branch": PANEL_BRANCH,
+            }
+            if sha:
+                body["sha"] = sha
+
+            try:
+                req = urllib.request.Request(
+                    api_url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers=headers,
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    if resp.status in (200, 201):
+                        max_used = local_max
+                        break
+            except urllib.error.HTTPError as he:
+                if he.code in (409, 422, 500, 502, 503, 504) and attempt < 5:
+                    time.sleep(random.uniform(0.6, 1.8) * attempt)
+                    continue
+                break
+            except Exception:
+                if attempt < 5:
+                    time.sleep(random.uniform(0.6, 1.5) * attempt)
+                    continue
+                break
+
+        rem = max(0, self.limit - max_used)
+        with self._lock:
+            self.used = max_used
+            self.remaining = rem
+        return max_used, rem
+
+
+QUOTA = WeeklyQuotaManager()
+USER_CREDS_OVERRIDE: dict = {}
 
 
 def parse_float_env(name: str, default: float) -> float:
@@ -2295,6 +2739,11 @@ class LiveDashboard:
             "stop_requested": False,
             "controls_require_password": bool(self.control_token),
             "fcm_enabled": bool(FCM_SERVICE_ACCOUNT_JSON),
+            "account_id": ACCOUNT_ID or "default",
+            "last_error": None,
+            "private_view": bool(PRIVATE_VIEW and self.control_token),
+            "quota_used": 0,
+            "quota_limit": WEEKLY_GAME_LIMIT,
             "config_version": 1,
             "game_url": "",
             "fen": chess.STARTING_FEN,
@@ -2385,18 +2834,18 @@ class LiveDashboard:
                 if self.state["max_games"] != cur_game:
                     self.state["max_games"] = cur_game
                     changes.append(f"Son maç ({cur_game})")
-            elif "delta_games" in body:
+            elif "delta_games" in body or "max_games" in body:
+                quota_cap = 50
+                if not QUOTA.exempt and QUOTA.limit > 0:
+                    # Mevcut maç dahil toplam oynanabilecek üst sınır
+                    quota_cap = max(cur_game, cur_game + max(0, QUOTA.remaining - 1))
                 try:
-                    delta = int(body["delta_games"])
-                except (TypeError, ValueError):
-                    delta = 0
-                new_max = max(cur_game, min(50, int(self.state["max_games"]) + delta))
-                if new_max != self.state["max_games"]:
-                    self.state["max_games"] = new_max
-                    changes.append(f"Maç={new_max}")
-            elif "max_games" in body:
-                try:
-                    new_max = max(cur_game, min(50, int(body["max_games"])))
+                    if "delta_games" in body:
+                        delta = int(body["delta_games"])
+                        target_max = int(self.state["max_games"]) + delta
+                    else:
+                        target_max = int(body["max_games"])
+                    new_max = max(cur_game, min(quota_cap, target_max))
                     if new_max != self.state["max_games"]:
                         self.state["max_games"] = new_max
                         changes.append(f"Maç={new_max}")
@@ -2706,6 +3155,11 @@ class LiveDashboard:
 
                 if parsed.path == "/state.json":
                     qs = parse_qs(parsed.query)
+                    if PRIVATE_VIEW and dash.control_token:
+                        provided = (self.headers.get("X-Panel-Token") or (qs.get("token") or qs.get("k") or [""])[0] or "").strip()
+                        if not dash._check_control_token(provided):
+                            self._send_json(401, {"ok": False, "error": "Canlı yayını izlemek için erişim kodu gerekli."})
+                            return
                     since_raw = (qs.get("since") or [""])[0].strip()
                     wait_raw = (qs.get("wait") or [""])[0].strip()
                     wait_sec = 0.0
@@ -3104,13 +3558,16 @@ class LiveDashboard:
                         self.backup_url = new_backup
                         if new_url != "CLOUDFLARE_NAMED_ACTIVE":
                             pages_url = self._publish_to_github_pages(new_url, online=True, backup_url=new_backup)
-                            print("================================================================", flush=True)
-                            print(f"YENI TUNEL ACILDI   : {self._format_public_link(new_url)}", flush=True)
-                            if new_backup:
-                                print(f"YEDEK TUNEL         : {self._format_public_link(new_backup)}", flush=True)
-                            if pages_url:
-                                print(f"SABIT PANEL GUNCELLENDI: {self._format_public_link(pages_url)}", flush=True)
-                            print("================================================================", flush=True)
+                            if PUBLIC_SAFE_MODE:
+                                print("[+] Yeni tünel açıldı (Public Güvenli Mod — linkler gizlendi).", flush=True)
+                            else:
+                                print("================================================================", flush=True)
+                                print(f"YENI TUNEL ACILDI   : {self._format_public_link(new_url)}", flush=True)
+                                if new_backup:
+                                    print(f"YEDEK TUNEL         : {self._format_public_link(new_backup)}", flush=True)
+                                if pages_url:
+                                    print(f"SABIT PANEL GUNCELLENDI: {self._format_public_link(pages_url)}", flush=True)
+                                print("================================================================", flush=True)
                             self.add_log("[+] Yeni tünel açıldı ve sabit panel güncellendi.")
                     else:
                         print("[!] Yeni tünel açılamadı, 15 sn sonra tekrar denenecek.", flush=True)
@@ -3136,33 +3593,83 @@ class LiveDashboard:
             print("================================================================", flush=True)
         elif url:
             pages_url = self._publish_to_github_pages(url, online=True, backup_url=backup_url)
-            print("================================================================", flush=True)
-            if pages_url:
-                print(f"SABIT CANLI PANEL   : {self._format_public_link(pages_url)}", flush=True)
-            print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
-            if backup_url:
-                print(f"YEDEK TUNEL LINKI   : {self._format_public_link(backup_url)}", flush=True)
-            if self._ephemeral_control_token and self.control_token:
-                print(f"GECICI KONTROL SIFRESI: {self.control_token} (Kalici sifre icin PANEL_TOKEN secret ekleyin)", flush=True)
-            elif self.control_token:
-                print("KONTROL MENUSU      : PANEL_TOKEN sifresi ile korumali (izleme herkese acik)", flush=True)
+            if PUBLIC_SAFE_MODE:
+                print("[+] Canlı yayın tüneli başlatıldı (Public Güvenli Mod aktif — linkler gizlendi).", flush=True)
             else:
-                print("KONTROL MENUSU      : Sifresiz (PANEL_TOKEN=none)", flush=True)
-            print("================================================================", flush=True)
+                print("================================================================", flush=True)
+                if pages_url:
+                    print(f"SABIT CANLI PANEL   : {self._format_public_link(pages_url)}", flush=True)
+                print(f"GECICI TUNEL LINKI  : {self._format_public_link(url)}", flush=True)
+                if backup_url:
+                    print(f"YEDEK TUNEL LINKI   : {self._format_public_link(backup_url)}", flush=True)
+                if self._ephemeral_control_token and self.control_token:
+                    print(f"GECICI KONTROL SIFRESI: {self.control_token} (Kalici sifre icin PANEL_TOKEN secret ekleyin)", flush=True)
+                elif self.control_token:
+                    print("KONTROL MENUSU      : PANEL_TOKEN sifresi ile korumali", flush=True)
+                else:
+                    print("KONTROL MENUSU      : Sifresiz (PANEL_TOKEN=none)", flush=True)
+                print("================================================================", flush=True)
         else:
             print("[!] Canlı panel linki oluşturulamadı, arka planda tekrar denenecek...", flush=True)
 
         self._watchdog_thread = threading.Thread(target=self._tunnel_watchdog_loop, daemon=True)
         self._watchdog_thread.start()
 
+    def _publish_to_worker(self, tunnel_url: str, online: bool = True, backup_url: str = "") -> bool:
+        """Aktif tünel adresini ve son durumu Cloudflare Worker KV'ye doğrudan yazar (409 çakışması yok, herkese gizli)."""
+        if not WORKER_URL or not PANEL_TOKEN_ENV:
+            return False
+        with self.lock:
+            last_res = dict(self.state["last_result"]) if isinstance(self.state.get("last_result"), dict) else None
+            last_err = dict(self.state["last_error"]) if isinstance(self.state.get("last_error"), dict) else None
+        clean_main = tunnel_url.rstrip("/") if (online and tunnel_url) else ""
+        clean_backup = backup_url.rstrip("/") if (online and backup_url) else ""
+        urls_list = [u for u in (clean_main, clean_backup) if u]
+        payload = {
+            "online": online,
+            "account_id": ACCOUNT_ID or "default",
+            "url": clean_main,
+            "backup_url": clean_backup,
+            "urls": urls_list,
+            "site": SITE,
+            "fcm_enabled": FCM.enabled,
+            "last_result": last_res,
+            "last_error": last_err,
+            "updated_at": int(time.time()),
+        }
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(
+                    f"{WORKER_URL}/internal/live",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Internal-Secret": PANEL_TOKEN_ENV,
+                        "User-Agent": "chess-bot-worker-client",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if 200 <= resp.status < 300:
+                        return True
+            except Exception as e:
+                if attempt < 3:
+                    time.sleep(0.8 * attempt)
+                    continue
+                print(f"[!] Cloudflare Worker canlı durum güncellenemedi: {e}", flush=True)
+        return False
+
     def _publish_to_github_pages(self, tunnel_url: str, online: bool = True, backup_url: str = "") -> str:
-        """Aktif tünel adresini sabit GitHub Pages deposundaki live.json dosyasına yazar."""
+        """Aktif tünel adresini Cloudflare Worker'a (tanımlıysa) veya GitHub Pages'e yazar."""
+        if WORKER_URL and PANEL_TOKEN_ENV:
+            self._publish_to_worker(tunnel_url, online=online, backup_url=backup_url)
+            return WORKER_URL
         if not PANEL_REPO or not PANEL_PAT or "/" not in PANEL_REPO:
             return ""
 
         clean_repo = PANEL_REPO.strip().strip("/")
         owner, repo_name = clean_repo.split("/", 1)
-        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/live.json"
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{LIVE_JSON_FILENAME}"
         headers = {
             "Authorization": f"Bearer {PANEL_PAT}",
             "Accept": "application/vnd.github+json",
@@ -3170,63 +3677,93 @@ class LiveDashboard:
             "Content-Type": "application/json",
         }
 
-        sha = None
-        try:
-            req_get = urllib.request.Request(f"{api_url}?ref={PANEL_BRANCH}", headers=headers, method="GET")
-            with urllib.request.urlopen(req_get, timeout=10) as resp:
-                existing = json.loads(resp.read().decode("utf-8"))
-                sha = existing.get("sha")
-        except urllib.error.HTTPError as he:
-            if he.code != 404:
-                print(f"[!] GitHub Pages live.json okunamadı (HTTP {he.code}).", flush=True)
-                return ""
-        except Exception as e:
-            print(f"[!] GitHub Pages bağlantı hatası: {e}", flush=True)
-            return ""
-
         with self.lock:
             last_res = dict(self.state["last_result"]) if isinstance(self.state.get("last_result"), dict) else None
+            last_err = dict(self.state["last_error"]) if isinstance(self.state.get("last_error"), dict) else None
         clean_main = tunnel_url.rstrip("/") if (online and tunnel_url) else ""
         clean_backup = backup_url.rstrip("/") if (online and backup_url) else ""
         urls_list = [u for u in (clean_main, clean_backup) if u]
         payload_data = {
             "online": online,
+            "account_id": ACCOUNT_ID or "default",
             "url": clean_main,
             "backup_url": clean_backup,
             "urls": urls_list,
             "site": SITE,
-            "requires_token": False,
+            "requires_token": bool(PRIVATE_VIEW and self.control_token),
+            "private_view": bool(PRIVATE_VIEW and self.control_token),
             "controls_require_password": bool(self.control_token),
             "fcm_enabled": FCM.enabled,
             "updated_at": int(time.time()),
         }
         if last_res:
             payload_data["last_result"] = last_res
+        if last_err:
+            payload_data["last_error"] = last_err
         encoded = base64.b64encode(
             (json.dumps(payload_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         ).decode("ascii")
 
-        body = {
-            "message": "chore: canlı panel adresini güncelle" if online else "chore: canlı panel çevrimdışı",
-            "content": encoded,
-            "branch": PANEL_BRANCH,
-        }
-        if sha:
-            body["sha"] = sha
-
-        try:
-            req_put = urllib.request.Request(
-                api_url,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="PUT",
-            )
-            with urllib.request.urlopen(req_put, timeout=12) as resp:
-                if resp.status not in (200, 201):
-                    print(f"[!] live.json güncellenemedi (HTTP {resp.status}).", flush=True)
+        # Eşzamanlı çoklu hesap yazmalarında HTTP 409 Conflict / geçici sunucu hatası için otomatik tekrar deneme
+        published = False
+        for attempt in range(1, 6):
+            sha = None
+            try:
+                req_get = urllib.request.Request(f"{api_url}?ref={PANEL_BRANCH}", headers=headers, method="GET")
+                with urllib.request.urlopen(req_get, timeout=10) as resp:
+                    existing = json.loads(resp.read().decode("utf-8"))
+                    sha = existing.get("sha")
+            except urllib.error.HTTPError as he:
+                if he.code != 404:
+                    if he.code in (409, 500, 502, 503, 504) and attempt < 5:
+                        time.sleep(random.uniform(0.6, 1.8) * attempt)
+                        continue
+                    print(f"[!] GitHub Pages {LIVE_JSON_FILENAME} okunamadı (HTTP {he.code}).", flush=True)
                     return ""
-        except Exception as e:
-            print(f"[!] GitHub Pages live.json güncellenemedi: {e}", flush=True)
+            except Exception as e:
+                if attempt < 5:
+                    time.sleep(random.uniform(0.6, 1.5) * attempt)
+                    continue
+                print(f"[!] GitHub Pages bağlantı hatası: {e}", flush=True)
+                return ""
+
+            body = {
+                "message": f"chore: {LIVE_JSON_FILENAME} güncelle" if online else f"chore: {LIVE_JSON_FILENAME} çevrimdışı",
+                "content": encoded,
+                "branch": PANEL_BRANCH,
+            }
+            if sha:
+                body["sha"] = sha
+
+            try:
+                req_put = urllib.request.Request(
+                    api_url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers=headers,
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req_put, timeout=12) as resp:
+                    if resp.status in (200, 201):
+                        published = True
+                        break
+                    print(f"[!] {LIVE_JSON_FILENAME} güncellenemedi (HTTP {resp.status}).", flush=True)
+                    return ""
+            except urllib.error.HTTPError as he:
+                if he.code in (409, 422, 500, 502, 503, 504) and attempt < 5:
+                    wait_s = random.uniform(0.7, 2.0) * attempt
+                    print(f"[*] GitHub Pages eşzamanlı yazma çakışması (HTTP {he.code}), {wait_s:.1f}s sonra tekrar deneniyor ({attempt}/5)...", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                print(f"[!] GitHub Pages {LIVE_JSON_FILENAME} güncellenemedi (HTTP {he.code}).", flush=True)
+                return ""
+            except Exception as e:
+                if attempt < 5:
+                    time.sleep(random.uniform(0.7, 1.8) * attempt)
+                    continue
+                print(f"[!] GitHub Pages {LIVE_JSON_FILENAME} güncellenemedi: {e}", flush=True)
+                return ""
+
+        if not published:
             return ""
 
         if repo_name.lower() == f"{owner.lower()}.github.io":
@@ -3235,7 +3772,7 @@ class LiveDashboard:
 
     def publish_live_state_async(self):
         """Maç bittiğinde live.json içine son maç sonucunu arka planda yazar."""
-        if not (PANEL_REPO and PANEL_PAT):
+        if not ((WORKER_URL and PANEL_TOKEN_ENV) or (PANEL_REPO and PANEL_PAT)):
             return
         with self._tunnel_lock:
             url = self.active_url
@@ -3255,7 +3792,7 @@ class LiveDashboard:
         self._stop_event.set()
         with self._rev_cond:
             self._rev_cond.notify_all()
-        if PANEL_REPO and PANEL_PAT:
+        if (WORKER_URL and PANEL_TOKEN_ENV) or (PANEL_REPO and PANEL_PAT):
             try:
                 self._publish_to_github_pages("", online=False)
             except Exception:
@@ -3460,6 +3997,66 @@ class FcmNotifier:
             print(f"[!] FCM push gönderilemedi: {e}", flush=True)
             return False
 
+    def send_error_sync(self, err: dict) -> bool:
+        if not self.sa or not isinstance(err, dict):
+            return False
+        try:
+            token = self._get_access_token()
+            if not token:
+                return False
+            site_lbl = str(err.get("site") or SITE).strip()
+            err_t = str(err.get("type") or "")
+            if err_t == "quota":
+                title = "⛔ Haftalık Oyun Limiti Doldu"
+            elif err_t == "auth":
+                title = f"⚠️ Giriş Hatası ({site_lbl})"
+            else:
+                title = f"⚠️ Bot Hatası ({site_lbl})"
+            body = str(err.get("message") or "Hesap bilgilerinizi kontrol edin.").strip()[:220]
+            project_id = str(self.sa["project_id"]).strip()
+            url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+            at_ts = str(err.get("at") or int(time.time()))
+            payload = {
+                "message": {
+                    "topic": self.topic,
+                    "notification": {"title": title, "body": body},
+                    "android": {
+                        "priority": "HIGH",
+                        "notification": {
+                            "channel_id": "chess_bot_results",
+                            "icon": "ic_stat_chess",
+                            "color": "#EF4444",
+                            "sound": "default",
+                            "tag": f"chess-err-{at_ts}",
+                        },
+                    },
+                    "data": {
+                        "type": "error",
+                        "error_type": str(err.get("type") or "runtime"),
+                        "error_code": str(err.get("code") or "ERROR"),
+                        "finished_at": at_ts,
+                        "game_idx": "0",
+                    },
+                }
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                ok = 200 <= resp.status < 300
+                if ok:
+                    print(f"[+] FCM hata bildirimi gönderildi ({self.topic}): {title}", flush=True)
+                return ok
+        except Exception as e:
+            print(f"[!] FCM hata bildirimi gönderilemedi: {e}", flush=True)
+            return False
+
     def send_result_async(self, res: dict):
         if not self.enabled:
             return
@@ -3485,9 +4082,25 @@ DASHBOARD.update(fcm_enabled=FCM.enabled)
 
 
 
+def _sanitize_for_public_stdout(msg: str) -> str:
+    s = str(msg or "")
+    if not PUBLIC_SAFE_MODE:
+        return s
+    if "Oyuncular:" in s or "Oyuncular güncellendi:" in s:
+        return "[*] Oyuncu bilgileri güncellendi."
+    if "Hamle [" in s or "Hamle algılandı" in s:
+        return ""
+    s = re.sub(r"https?://\S+", "[gizli-url]", s)
+    s = re.sub(r"Hesap:\s*[A-Za-z0-9_-]+", "Hesap: [gizli]", s)
+    s = re.sub(r"Mod:\s*[^\s|]+\s*\([^)]+\)", "Mod: dostluk", s)
+    return s
+
+
 def log(msg: str):
-    print(msg, flush=True)
     DASHBOARD.add_log(msg)
+    out = _sanitize_for_public_stdout(msg)
+    if out:
+        print(out, flush=True)
 
 
 # ===================== OYUN SONU ANALİZİ (TERK / SÜRE / İPTAL / MAT) =====================
@@ -4290,20 +4903,79 @@ class BaseSiteAdapter:
         }
         """, default=False))
 
+    def has_connection_timeout_banner(self) -> bool:
+        """Chess.com 'Bağlantı zaman aşımına uğradı. Lütfen sayfayı yeniden yükleyin.' uyarısını algılar."""
+        return bool(safe_evaluate(self.page, """
+        () => {
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const bodyTxt = norm(document.body ? document.body.innerText : '');
+            if (!bodyTxt) return false;
+            const patterns = [
+                'baglanti zaman asimina ugradi',
+                'lutfen sayfayi yeniden yukleyin',
+                'connection timed out',
+                'please reload the page',
+                'please refresh the page',
+                'lost connection to the server',
+                'sunucuyla baglanti kesildi',
+                'cannot connect to live chess'
+            ];
+            return patterns.some(p => bodyTxt.includes(p));
+        }
+        """, default=False))
+
+    def _is_point_unobscured_for_turnstile(self, cx: float, cy: float) -> bool:
+        """Verilen (cx, cy) koordinatının başka bir boş modal veya hata çubuğu altında kalmadığını doğrular."""
+        return bool(safe_evaluate(self.page, f"""
+        () => {{
+            const els = document.elementsFromPoint({cx:.1f}, {cy:.1f});
+            if (!els || !els.length) return true;
+            const top = els[0];
+            if (!top) return true;
+            const norm = (s) => (s || '').replace(/İ/g,'i').replace(/I/g,'i').replace(/ı/g,'i').toLowerCase();
+            const topTxt = norm(top.innerText || '');
+            if (topTxt.includes('baglanti zaman asimina ugradi') || topTxt.includes('connection timed out')) {{
+                return false;
+            }}
+            const tag = (top.tagName || '').toLowerCase();
+            if (tag === 'iframe') return true;
+            const idCls = ((top.id || '') + ' ' + (typeof top.className === 'string' ? top.className : '')).toLowerCase();
+            if (idCls.includes('turnstile') || idCls.includes('challenge') || idCls.includes('cf-') || idCls.includes('captcha')) {{
+                return true;
+            }}
+            // Eğer en üstteki öğe başka bir modal arka planıysa ve altında iframe varsa engellenmiş demektir
+            const hasIframeBelow = els.slice(1, 5).some(e => (e.tagName || '').toLowerCase() === 'iframe');
+            if (hasIframeBelow && (idCls.includes('backdrop') || idCls.includes('overlay') || idCls.includes('modal'))) {{
+                return false;
+            }}
+            return true;
+        }}
+        """, default=True))
+
     def find_turnstile_box(self) -> dict | None:
-        # 1) En güvenilir yöntem: doğrudan Cloudflare iframe'inin frame_element() kutusu (Shadow DOM dahil!)
+        # 1) Öncelik: görünür ve başka modal altında kalmamış Cloudflare iframe'ini seç (birden fazla üst üste açıldıysa!)
+        frame_boxes: list[dict] = []
         try:
             for fr in self.page.frames:
                 u = (fr.url or "").lower()
                 if "challenges.cloudflare.com" in u or "turnstile" in u:
                     try:
                         b = fr.frame_element().bounding_box()
-                        if b and 40 < b["width"] < 650 and 20 < b["height"] < 220:
-                            return b
+                        if b and 40 < b["width"] < 650 and 20 < b["height"] < 220 and b["y"] >= 0:
+                            frame_boxes.append(b)
                     except Exception:
                         pass
         except Exception:
             pass
+
+        if frame_boxes:
+            # En son eklenen (genelde üstteki) çerçeveden başlayarak engellenmemiş olanı seç
+            for b in reversed(frame_boxes):
+                cx = b["x"] + 28.0
+                cy = b["y"] + (b["height"] / 2.0)
+                if self._is_point_unobscured_for_turnstile(cx, cy):
+                    return b
+            return frame_boxes[-1]
 
         # 2) Standart seçiciler
         for sel in [
@@ -4317,11 +4989,14 @@ class BaseSiteAdapter:
             "#challenge-stage"
         ]:
             try:
-                el = self.page.locator(sel).first
-                if el.is_visible(timeout=400):
-                    b = el.bounding_box()
-                    if b and 40 < b["width"] < 650 and 20 < b["height"] < 220:
-                        return b
+                loc = self.page.locator(sel)
+                cnt = min(loc.count(), 4)
+                for idx in range(cnt - 1, -1, -1):
+                    el = loc.nth(idx)
+                    if el.is_visible(timeout=250):
+                        b = el.bounding_box()
+                        if b and 40 < b["width"] < 650 and 20 < b["height"] < 220 and b["y"] >= 0:
+                            return b
             except Exception:
                 pass
 
@@ -4346,18 +5021,20 @@ class BaseSiteAdapter:
             walk(document.body);
 
             // Önce görünür Cloudflare / Turnstile iframe'i ara
+            const iframeHits = [];
             for (const el of allNodes) {
                 if (el.tagName === 'IFRAME') {
                     const src = (el.getAttribute('src') || '').toLowerCase();
                     const title = (el.getAttribute('title') || '').toLowerCase();
                     const r = el.getBoundingClientRect();
-                    if (r.width >= 200 && r.width <= 480 && r.height >= 45 && r.height <= 140) {
+                    if (r.width >= 200 && r.width <= 480 && r.height >= 45 && r.height <= 140 && r.top >= 0) {
                         if (src.includes('cloudflare') || src.includes('turnstile') || title.includes('cloudflare') || title.includes('human') || r.top > 40) {
-                            return { x: r.left, y: r.top, width: r.width, height: r.height };
+                            iframeHits.push({ x: r.left, y: r.top, width: r.width, height: r.height });
                         }
                     }
                 }
             }
+            if (iframeHits.length) return iframeHits[iframeHits.length - 1];
 
             // cf-turnstile-response input'unun kapsayıcısı
             const inp = document.querySelector('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]');
@@ -4365,7 +5042,7 @@ class BaseSiteAdapter:
                 let el = inp.parentElement;
                 for (let i = 0; i < 5 && el; i++) {
                     const r = el.getBoundingClientRect();
-                    if (r.width >= 200 && r.width <= 460 && r.height >= 45 && r.height <= 120) {
+                    if (r.width >= 200 && r.width <= 460 && r.height >= 45 && r.height <= 120 && r.top >= 0) {
                         return { x: r.left, y: r.top, width: r.width, height: r.height };
                     }
                     el = el.parentElement;
@@ -4415,14 +5092,21 @@ class BaseSiteAdapter:
         if not self.has_turnstile_widget():
             return False
 
+        # Kutucuğun Cloudflare iframe içinde tam çizilmesi için kısa nefes payı
+        time.sleep(1.5)
+        x_offsets = (28.0, 25.0, 32.0, 29.0)
+
         for attempt in range(4):
+            if self.has_connection_timeout_banner():
+                log("[!] Doğrulama sırasında 'Bağlantı zaman aşımına uğradı' uyarısı algılandı!")
+                return False
             if not self.has_turnstile_widget():
                 return True
 
             box = self.find_turnstile_box()
             if box:
-                cx = box["x"] + random.uniform(22, 34)
-                cy = box["y"] + (box["height"] / 2.0) + random.uniform(-3, 3)
+                cx = box["x"] + x_offsets[attempt % len(x_offsets)] + random.uniform(-1.5, 1.5)
+                cy = box["y"] + (box["height"] / 2.0) + random.uniform(-2.5, 2.5)
             elif login_btn is not None:
                 try:
                     bb = login_btn.bounding_box()
@@ -4443,8 +5127,11 @@ class BaseSiteAdapter:
                 time.sleep(1.5)
                 continue
 
-            for _ in range(9):
-                time.sleep(0.9)
+            for _ in range(8):
+                time.sleep(0.85)
+                if self.has_connection_timeout_banner():
+                    log("[!] Doğrulama beklerken bağlantı zaman aşımı çıktı, sayfa yenilenecek...")
+                    return False
                 if not self.is_cf_interstitial() and (not self.has_turnstile_widget() or self.is_turnstile_solved()):
                     log("[+] Cloudflare doğrulama kutucuğu geçildi!")
                     time.sleep(0.8)
@@ -4456,17 +5143,18 @@ class BaseSiteAdapter:
         """Oyun başlatırken açılan 'İlerlemek için kutuyu işaretleyin' / Cloudflare Turnstile pencerelerini çözer."""
         if not self.has_turnstile_widget():
             return False
+        if self.has_connection_timeout_banner():
+            return False
         DASHBOARD.update(status="Cloudflare doğrulaması geçiliyor...", status_tone="")
         log("[*] Oyun içi Cloudflare doğrulama penceresi algılandı, kutucuk işaretleniyor...")
-        time.sleep(1.0)
         solved = self.click_turnstile(allow_already_solved=True)
-        # Bazen iki doğrulama penceresi üst üste gelebilir; kalan varsa onu da çöz
-        if self.has_turnstile_widget():
-            time.sleep(1.2)
+        # Bazen iki doğrulama penceresi üst üste gelebilir; bağlantı kopmadıysa kalanını da çöz
+        if self.has_turnstile_widget() and not self.has_connection_timeout_banner():
+            time.sleep(1.0)
             solved = self.click_turnstile(allow_already_solved=True) or solved
         if solved:
             DASHBOARD.update(status="Doğrulama geçildi, maç başlatılıyor...", status_tone="")
-        return True
+        return solved
 
     def pass_cf_if_needed(self):
         for attempt in range(6):
@@ -4485,13 +5173,22 @@ class BaseSiteAdapter:
                     time.sleep(1.5)
                     return
 
+    def detect_logged_in_username(self) -> str:
+        return ""
+
     def save_session(self):
         try:
             cookies = self.context.cookies([self.base_url])
             if cookies:
-                with open(self.session_file, "w", encoding="utf-8") as f:
-                    json.dump(cookies, f)
-                log(f"[+] {self.site_name} oturumu kaydedildi ({len(cookies)} çerez).")
+                if PANEL_TOKEN_ENV:
+                    blob = encrypt_json_blob(cookies, PANEL_TOKEN_ENV)
+                    with open(self.session_file, "w", encoding="utf-8") as f:
+                        json.dump({"encrypted": True, "v": 1, "blob": blob}, f)
+                    log(f"[+] {self.site_name} oturumu şifreli (AES-256) olarak kaydedildi ({len(cookies)} çerez).")
+                else:
+                    with open(self.session_file, "w", encoding="utf-8") as f:
+                        json.dump(cookies, f)
+                    log(f"[+] {self.site_name} oturumu kaydedildi ({len(cookies)} çerez).")
         except Exception as e:
             log(f"[!] Oturum kaydetme hatası: {e}")
 
@@ -4501,7 +5198,15 @@ class BaseSiteAdapter:
             try:
                 with open(self.session_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, list) and data:
+                if isinstance(data, dict) and data.get("encrypted") and data.get("blob"):
+                    if PANEL_TOKEN_ENV:
+                        try:
+                            dec = decrypt_creds_blob(str(data["blob"]), PANEL_TOKEN_ENV)
+                            if isinstance(dec, list) and dec:
+                                sources.append(("şifreli oturum (cache)", dec))
+                        except Exception:
+                            log("[*] Şifreli oturum önbelleği çözülemedi, yeni giriş yapılacak.")
+                elif isinstance(data, list) and data:
                     sources.append(("kayıtlı oturum (cache)", data))
             except Exception:
                 pass
@@ -4641,9 +5346,20 @@ class ChessComAdapter(BaseSiteAdapter):
 
     def __init__(self, context, page, mouse: HumanMouse):
         super().__init__(context, page, mouse)
-        self.username = os.getenv("CHESS_USERNAME")
-        self.password = os.getenv("CHESS_PASSWORD")
-        self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
+        if ACCOUNT_ID:
+            self.session_file = f"session_cookies_chesscom_{ACCOUNT_ID}.json"
+        ov_u = str(USER_CREDS_OVERRIDE.get("cu") or "").strip()
+        ov_p = str(USER_CREDS_OVERRIDE.get("cp") or "")
+        ov_c = str(USER_CREDS_OVERRIDE.get("cc") or "").strip()
+        self._using_user_creds = bool(ov_u or ov_p or ov_c)
+        if self._using_user_creds:
+            self.username = ov_u
+            self.password = ov_p
+            self.env_cookies = ov_c
+        else:
+            self.username = (os.getenv("CHESS_USERNAME") or "").strip()
+            self.password = os.getenv("CHESS_PASSWORD") or ""
+            self.env_cookies = (os.getenv("CHESS_COOKIES") or "").strip()
         self._api_rating_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._ws_games_by_id: dict[str, dict[str, str]] = {}
         self._callback_cache: dict[str, dict[str, str]] = {}
@@ -4906,6 +5622,34 @@ class ChessComAdapter(BaseSiteAdapter):
             time.sleep(0.6)
         return False
 
+    def detect_logged_in_username(self) -> str:
+        res = safe_evaluate(self.page, """
+        () => {
+            const sels = [
+                '.nav-user-popover a[href*="/member/"]',
+                '.home-user-info a[href*="/member/"]',
+                '#sb a[href*="/member/"]',
+                'a[data-cy="nav-link-profile"]',
+                'a[href*="/member/"]'
+            ];
+            for (const s of sels) {
+                const el = document.querySelector(s);
+                if (!el) continue;
+                const href = el.getAttribute('href') || '';
+                const m = href.match(/\/member\/([A-Za-z0-9_-]{2,40})/);
+                if (m) return m[1];
+            }
+            if (window.context && window.context.user && window.context.user.username) {
+                return String(window.context.user.username);
+            }
+            return '';
+        }
+        """, default="")
+        u = str(res or "").strip()
+        if not u and self.username and "@" not in self.username:
+            u = self.username.strip()
+        return u
+
     def verify_cookie_session(self) -> bool:
         self.page.goto("https://www.chess.com/home", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.5)
@@ -4931,13 +5675,90 @@ class ChessComAdapter(BaseSiteAdapter):
             pass_inp.fill("")
             pass_inp.type(self.password, delay=random.randint(45, 95))
 
+    def _read_login_error_dom(self) -> tuple[str, str]:
+        """Chess.com giriş sayfasındaki hata mesajını okur ve kullanıcıya anlaşılır Türkçe sebep döndürür."""
+        raw_err = safe_evaluate(self.page, """
+        () => {
+            const sels = [
+                '.authentication-login-error',
+                '.login-error',
+                '.form-error-message',
+                '.cc-alert-banner-component',
+                '.cc-input-error-message',
+                '[data-cy*="error"]',
+                '[role="alert"]',
+                '.alert-banner-message',
+                'p[class*="error"]',
+                'div[class*="error"]'
+            ];
+            const out = [];
+            for (const s of sels) {
+                for (const el of document.querySelectorAll(s)) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (t && t.length >= 4 && t.length <= 260 && !out.includes(t)) out.push(t);
+                }
+            }
+            const url = window.location.href.toLowerCase();
+            const body = (document.body ? document.body.innerText : '').slice(0, 1800);
+            return { errs: out, url, body };
+        }
+        """, default={})
+        if not isinstance(raw_err, dict):
+            return "", ""
+        errs_txt = " | ".join(raw_err.get("errs") or [])
+        body_txt = str(raw_err.get("body") or "")
+        url_txt = str(raw_err.get("url") or "")
+        low = normalize_tr(errs_txt + " " + body_txt + " " + url_txt)
+
+        if any(k in low for k in ("two-factor", "2fa", "verification code", "dogrulama kodu", "authenticator", "otp")):
+            return "TWO_FACTOR_REQUIRED", "Chess.com iki adımlı doğrulama (2FA) kodu istiyor. Hesap sekmesine tarayıcı çerezlerini (Cookies) girin veya 2FA'yı kontrol edin."
+        if any(k in low for k in (
+            "invalid username", "invalid password", "wrong password", "incorrect",
+            "hatali", "yanlis", "gecersiz kullanici", "does not match", "not recognized",
+            "eslesmiyor", "bulunamadi", "could not find", "please check your username"
+        )):
+            return "INVALID_CREDENTIALS", "Chess.com kullanıcı adı veya şifre hatalı! Hesap sekmesinden bilgilerinizi kontrol edip tekrar kaydedin."
+        if any(k in low for k in ("account closed", "banned", "suspended", "locked", "hesabiniz kapatildi", "askiya alindi")):
+            return "ACCOUNT_LOCKED", "Chess.com hesabı kilitli veya askıya alınmış görünüyor."
+        if any(k in low for k in ("too many", "rate limit", "cok fazla", "try again later", "daha sonra tekrar")):
+            return "RATE_LIMITED", "Çok fazla hatalı giriş denemesi nedeniyle Chess.com geçici olarak engelledi. Bir süre sonra tekrar deneyin."
+        if errs_txt:
+            return "LOGIN_FAILED", f"Chess.com giriş hatası: {errs_txt[:150]}"
+        return "", ""
+
     def login(self):
         DASHBOARD.update(status="Chess.com oturumu açılıyor...", status_tone="")
+        if self.env_cookies:
+            try:
+                parsed_c = json.loads(self.env_cookies)
+                if not isinstance(parsed_c, list) or not parsed_c:
+                    raise ValueError("Liste değil")
+            except Exception:
+                raise AccountAuthError(
+                    "INVALID_COOKIES",
+                    "Chess.com çerez (Cookie) verisi geçerli JSON formatında değil! Hesap sekmesinden düzeltin.",
+                    "Chess.com",
+                )
+
         if not self.env_cookies and (not self.username or not self.password):
-            raise RuntimeError("CHESS_USERNAME/CHESS_PASSWORD veya CHESS_COOKIES eksik.")
+            raise AccountAuthError(
+                "MISSING_CREDENTIALS",
+                "Chess.com kullanıcı adı ve şifre (veya çerez) eksik! Hesap sekmesinden bilgilerinizi girip kaydedin.",
+                "Chess.com",
+            )
         if self.load_cached_cookies(self.env_cookies):
+            DASHBOARD.update(last_error=None)
             dismiss_popups_and_banners(self.page, self.is_game_over)
             return
+
+        if not self.username or not self.password:
+            raise AccountAuthError(
+                "COOKIES_EXPIRED",
+                "Chess.com çerezlerinin süresi dolmuş veya geçersiz! Hesap sekmesinden yeni çerez veya kullanıcı adı/şifre girin.",
+                "Chess.com",
+            )
 
         log("[*] Chess.com giriş sayfasına gidiliyor...")
         self.page.goto("https://www.chess.com/login", wait_until="domcontentloaded", timeout=40000)
@@ -4945,9 +5766,11 @@ class ChessComAdapter(BaseSiteAdapter):
         self.pass_cf_if_needed()
         dismiss_popups_and_banners(self.page, self.is_game_over)
         if self.wait_login(timeout_sec=3):
+            DASHBOARD.update(last_error=None)
             self.save_session()
             return
 
+        last_err_code, last_err_msg = "", ""
         for attempt in range(1, 4):
             log(f"[*] Chess.com giriş denemesi {attempt}/3...")
             self.pass_cf_if_needed()
@@ -4964,13 +5787,26 @@ class ChessComAdapter(BaseSiteAdapter):
 
             if self.wait_login(timeout_sec=12):
                 log(f"[+] Chess.com girişi başarılı: {self.page.url}")
+                DASHBOARD.update(last_error=None)
                 self.save_session()
                 dismiss_popups_and_banners(self.page, self.is_game_over)
                 return
+
+            err_code, err_msg = self._read_login_error_dom()
+            if err_code:
+                last_err_code, last_err_msg = err_code, err_msg
+                log(f"[!] Chess.com giriş uyarısı: {err_msg}")
+                if err_code in ("INVALID_CREDENTIALS", "TWO_FACTOR_REQUIRED", "ACCOUNT_LOCKED", "RATE_LIMITED"):
+                    save_debug_screenshot(self.page, "debug_login_error.png")
+                    raise AccountAuthError(err_code, err_msg, "Chess.com")
             time.sleep(2)
 
-        self.page.screenshot(path="debug_login_error.png")
-        raise RuntimeError("Chess.com girişi tamamlanamadı.")
+        save_debug_screenshot(self.page, "debug_login_error.png")
+        raise AccountAuthError(
+            last_err_code or "LOGIN_FAILED",
+            last_err_msg or "Chess.com girişi tamamlanamadı! Kullanıcı adı/şifrenizi kontrol edin (gerekirse çerez kullanın).",
+            "Chess.com",
+        )
 
     def find_green_sidebar_button_box(self) -> dict | None:
         return safe_evaluate(self.page, """
@@ -5311,16 +6147,38 @@ class ChessComAdapter(BaseSiteAdapter):
     def wait_game_start(self, prev_game_url: str, timeout_sec: int = 60) -> bool:
         deadline = time.time() + timeout_sec
         reclick_after_cf_count = 0
+        cf_fail_streak = 0
         while time.time() < deadline:
+            if DASHBOARD.is_stop_requested():
+                return False
             cur = self.page.url
             if ("/game/live/" in cur or re.search(r"/game/\d+", cur)) and cur != prev_game_url and not self.is_game_over():
                 return True
 
-            # Eşleşme beklenirken Cloudflare doğrulama kutusu çıkarsa anında işaretle ve gerekirse Oyna'ya tekrar bas
+            # "Bağlantı zaman aşımına uğradı. Lütfen sayfayı yeniden yükleyin." algılanırsa derhal çıkıp sayfayı yenilet
+            if self.has_connection_timeout_banner():
+                log("[!] Eşleşme ekranında 'Bağlantı zaman aşımına uğradı' uyarısı algılandı!")
+                return False
+
+            # Eşleşme beklenirken Cloudflare doğrulama kutusu çıkarsa işaretle; çözülmezse yenilemeye bırak
             if self.has_turnstile_widget():
-                self.handle_turnstile_modal()
+                solved = self.handle_turnstile_modal()
+                if self.has_connection_timeout_banner():
+                    return False
+                if not solved and self.has_turnstile_widget():
+                    cf_fail_streak += 1
+                    if cf_fail_streak >= 2:
+                        log("[!] Cloudflare doğrulama penceresi takılı kaldı, sayfa yenilenip tekrar denenecek...")
+                        return False
+                else:
+                    cf_fail_streak = 0
                 time.sleep(1.5)
-                if not self.has_turnstile_widget() and self.find_green_sidebar_button_box() and reclick_after_cf_count < 2:
+                if (
+                    not self.has_turnstile_widget()
+                    and not self.has_connection_timeout_banner()
+                    and self.find_green_sidebar_button_box()
+                    and reclick_after_cf_count < 2
+                ):
                     reclick_after_cf_count += 1
                     log("[*] Doğrulama sonrası 'Oyunu Başlatın' butonuna tekrar basılıyor...")
                     self.click_start_play_button(timeout_sec=4.0)
@@ -5543,7 +6401,7 @@ class ChessComAdapter(BaseSiteAdapter):
                     time.sleep(1.0)
                 time.sleep(0.8)
             else:
-                self.page.screenshot(path="debug_friendly_link_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_link_timeout.png")
                 raise RuntimeError("Chess.com davet linki ile maç başlatılamadı (zaman aşımı).")
 
         elif mode == "friend_challenge":
@@ -5625,7 +6483,7 @@ class ChessComAdapter(BaseSiteAdapter):
                 self.try_accept_incoming_challenge(friend_user)
                 time.sleep(0.8)
             else:
-                self.page.screenshot(path="debug_friendly_challenge_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_challenge_timeout.png")
                 raise RuntimeError(f"{friend_user} meydan okumayı 4 dakika içinde kabul etmedi.")
 
         else:
@@ -5659,7 +6517,7 @@ class ChessComAdapter(BaseSiteAdapter):
                         pass
                 time.sleep(0.8)
             else:
-                self.page.screenshot(path="debug_friendly_accept_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_accept_timeout.png")
                 raise RuntimeError("5 dakika içinde gelen dostluk daveti alınamadı.")
 
         self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
@@ -5673,52 +6531,92 @@ class ChessComAdapter(BaseSiteAdapter):
             return self._start_chesscom_friendly(GAME_MODE, FRIEND_TARGET, prev_game_url, game_idx)
         self._reset_game_player_caches()
         DASHBOARD.update(status="Rakip aranıyor...", status_tone="", game_over=False, game_over_outcome="", game_over_reason="", game_over_reason_code="", game_url="", last_move_meta="--", my_name="", my_rating="", opp_name="", opp_rating="")
-        log("[*] Chess.com yeni maç başlatılıyor...")
-        self.load_play_page_reliably("https://www.chess.com/play/online")
-        time.sleep(1.5)
-        self.handle_turnstile_modal()
-        dismiss_popups_and_banners(self.page, self.is_game_over)
 
-        if not self.click_start_play_button(timeout_sec=10.0):
-            log("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
-            try:
-                find_first_visible(self.page, ["[data-tab='newGame']", "a[href*='/play/online/new']"], timeout_ms=4000).click()
-                time.sleep(1.5)
-            except Exception:
-                self.load_play_page_reliably("https://www.chess.com/play/online/new")
-                time.sleep(1.5)
+        for cycle in range(1, 4):
+            if DASHBOARD.is_stop_requested():
+                return ""
+            log(f"[*] Chess.com yeni maç başlatılıyor (deneme {cycle}/3)...")
+            self.load_play_page_reliably("https://www.chess.com/play/online")
+            time.sleep(1.5)
 
-            if not self.click_start_play_button(timeout_sec=12.0):
-                st = self.is_play_ui_rendered()
-                log(
-                    f"[!] Hata anı durum -> board={st.get('hasBoard')} top={st.get('boardTop')} "
-                    f"sidebar={st.get('hasSidebar')} navBroken={st.get('navBroken')} "
-                    f"skipLink={st.get('skipLinkBroken')} css={st.get('loadedSheets')} "
-                    f"failedAssets={self._failed_asset_count} url={st.get('url')}"
-                )
-                self.page.screenshot(path="debug_no_play_button.png")
-                raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
+            if self.has_connection_timeout_banner():
+                log("[!] Sayfa açılışında bağlantı zaman aşımı çıktı, sayfa yenileniyor...")
+                self.clear_browser_cache(disable_cache=False)
+                time.sleep(2.0)
+                continue
 
-        time.sleep(1.8)
-        for _ in range(2):
-            if self.handle_blocking_modal():
-                time.sleep(1.5)
-                if self.find_green_sidebar_button_box():
-                    self.click_start_play_button(timeout_sec=4.0)
+            if self.has_turnstile_widget():
+                self.handle_turnstile_modal()
+                if self.has_connection_timeout_banner():
+                    log("[!] Doğrulama sonrası bağlantı koptu, sayfa yenileniyor...")
+                    time.sleep(2.0)
+                    continue
+
+            dismiss_popups_and_banners(self.page, self.is_game_over)
+
+            if not self.has_turnstile_widget() and not self.click_start_play_button(timeout_sec=10.0):
+                log("[*] Başlat butonu görünmüyor, 'Yeni Oyun' sekmesi açılıyor...")
+                try:
+                    find_first_visible(self.page, ["[data-tab='newGame']", "a[href*='/play/online/new']"], timeout_ms=4000).click()
                     time.sleep(1.5)
-            else:
-                break
+                except Exception:
+                    self.load_play_page_reliably("https://www.chess.com/play/online/new")
+                    time.sleep(1.5)
 
-        log("[*] Rakip bekleniyor...")
-        if not self.wait_game_start(prev_game_url, timeout_sec=60):
-            self.page.screenshot(path="debug_after_play_click.png")
-            raise RuntimeError(f"Eşleşme zaman aşımı: {self.page.url}")
+                if not self.has_turnstile_widget() and not self.click_start_play_button(timeout_sec=12.0):
+                    st = self.is_play_ui_rendered()
+                    log(
+                        f"[!] Hata anı durum -> board={st.get('hasBoard')} top={st.get('boardTop')} "
+                        f"sidebar={st.get('hasSidebar')} navBroken={st.get('navBroken')} "
+                        f"skipLink={st.get('skipLinkBroken')} css={st.get('loadedSheets')} "
+                        f"failedAssets={self._failed_asset_count} url={st.get('url')}"
+                    )
+                    if cycle < 3:
+                        time.sleep(2.0)
+                        continue
+                    save_debug_screenshot(self.page, "debug_no_play_button.png")
+                    raise RuntimeError("Chess.com başlatma butonu bulunamadı.")
 
-        self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
-        time.sleep(1.0)
-        dismiss_popups_and_banners(self.page, self.is_game_over)
-        log(f"[+] Maç başladı: {self.page.url}")
-        return self.page.url
+            time.sleep(1.8)
+            need_reload = False
+            for _ in range(2):
+                if self.has_connection_timeout_banner():
+                    need_reload = True
+                    break
+                if self.handle_blocking_modal():
+                    time.sleep(1.5)
+                    if self.has_connection_timeout_banner():
+                        need_reload = True
+                        break
+                    # Turnstile veya modal hâlâ açıksa ASLA ikinci kez Oyna'ya basma (üst üste çift pencere açılmasını önler!)
+                    if not self.has_turnstile_widget() and self.find_green_sidebar_button_box():
+                        self.click_start_play_button(timeout_sec=4.0)
+                        time.sleep(1.5)
+                else:
+                    break
+
+            if need_reload:
+                log("[!] Bağlantı zaman aşımı nedeniyle sayfa temizlenip yeniden yükleniyor...")
+                DASHBOARD.update(status="Bağlantı yenileniyor...", status_tone="")
+                time.sleep(2.0)
+                continue
+
+            log("[*] Rakip bekleniyor...")
+            if self.wait_game_start(prev_game_url, timeout_sec=50):
+                self.page.locator("wc-chess-board, chess-board").first.wait_for(state="visible", timeout=15000)
+                time.sleep(1.0)
+                dismiss_popups_and_banners(self.page, self.is_game_over)
+                log(f"[+] Maç başladı: {self.page.url}")
+                return self.page.url
+
+            if cycle < 3:
+                log("[!] Eşleşme/doğrulama zaman aşımına uğradı, sayfa yenilenerek tekrar deneniyor...")
+                DASHBOARD.update(status="Bağlantı yenileniyor, tekrar deneniyor...", status_tone="")
+                time.sleep(2.0)
+                continue
+
+        save_debug_screenshot(self.page, "debug_after_play_click.png")
+        raise RuntimeError(f"Eşleşme zaman aşımı (Bağlantı/Cloudflare doğrulaması geçilemedi): {self.page.url}")
 
     def detect_player_color(self) -> chess.Color:
         is_flipped = safe_evaluate(self.page, """
@@ -6542,9 +7440,20 @@ class LichessAdapter(BaseSiteAdapter):
 
     def __init__(self, context, page, mouse: HumanMouse):
         super().__init__(context, page, mouse)
-        self.username = os.getenv("LICHESS_USERNAME") or os.getenv("CHESS_USERNAME")
-        self.password = os.getenv("LICHESS_PASSWORD") or os.getenv("CHESS_PASSWORD")
-        self.env_cookies = (os.getenv("LICHESS_COOKIES") or "").strip()
+        if ACCOUNT_ID:
+            self.session_file = f"session_cookies_lichess_{ACCOUNT_ID}.json"
+        ov_u = str(USER_CREDS_OVERRIDE.get("lu") or "").strip()
+        ov_p = str(USER_CREDS_OVERRIDE.get("lp") or "")
+        ov_c = str(USER_CREDS_OVERRIDE.get("lc") or "").strip()
+        self._using_user_creds = bool(ov_u or ov_p or ov_c)
+        if self._using_user_creds:
+            self.username = ov_u
+            self.password = ov_p
+            self.env_cookies = ov_c
+        else:
+            self.username = (os.getenv("LICHESS_USERNAME") or os.getenv("CHESS_USERNAME") or "").strip()
+            self.password = os.getenv("LICHESS_PASSWORD") or os.getenv("CHESS_PASSWORD") or ""
+            self.env_cookies = (os.getenv("LICHESS_COOKIES") or "").strip()
 
     def is_logged_in_dom(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -6565,6 +7474,26 @@ class LichessAdapter(BaseSiteAdapter):
         }
         """, default=False))
 
+    def detect_logged_in_username(self) -> str:
+        res = safe_evaluate(self.page, """
+        () => {
+            const tag = document.querySelector('#user_tag');
+            if (tag && (tag.innerText || tag.textContent || '').trim()) {
+                return (tag.innerText || tag.textContent).trim();
+            }
+            const a = document.querySelector('.dasher a[href*="/@/"], header a[href*="/@/"]');
+            if (a) {
+                const m = (a.getAttribute('href') || '').match(/\/@\/([A-Za-z0-9_-]{2,40})/);
+                if (m) return m[1];
+            }
+            return '';
+        }
+        """, default="")
+        u = str(res or "").strip()
+        if not u and self.username:
+            u = self.username.strip()
+        return u
+
     def verify_cookie_session(self) -> bool:
         self.page.goto("https://lichess.org/", wait_until="domcontentloaded", timeout=35000)
         time.sleep(2.5)
@@ -6584,13 +7513,68 @@ class LichessAdapter(BaseSiteAdapter):
             pass_inp.fill("")
             pass_inp.type(self.password, delay=random.randint(45, 95))
 
+    def _read_lichess_login_error(self) -> tuple[str, str]:
+        raw = safe_evaluate(self.page, """
+        () => {
+            const sels = ['.error', '.form-error', '.flash-error', 'p.error', '[role="alert"]'];
+            const out = [];
+            for (const s of sels) {
+                for (const el of document.querySelectorAll(s)) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (t && t.length >= 3 && t.length <= 240 && !out.includes(t)) out.push(t);
+                }
+            }
+            const body = (document.body ? document.body.innerText : '').slice(0, 1500);
+            return { errs: out, body };
+        }
+        """, default={})
+        if not isinstance(raw, dict):
+            return "", ""
+        errs_txt = " | ".join(raw.get("errs") or [])
+        low = normalize_tr(errs_txt + " " + str(raw.get("body") or ""))
+        if any(k in low for k in ("invalid username or password", "gecersiz kullanici", "yanlis sifre", "hatali")):
+            return "INVALID_CREDENTIALS", "Lichess kullanıcı adı veya şifre hatalı! Hesap sekmesinden bilgilerinizi kontrol edin."
+        if any(k in low for k in ("totp", "two-factor", "2fa", "authentication code", "dogrulama kodu")):
+            return "TWO_FACTOR_REQUIRED", "Lichess iki adımlı doğrulama (2FA) istiyor. Hesap sekmesine Lichess çerezlerini (Cookies) girin."
+        if any(k in low for k in ("closed", "kapatildi", "banned")):
+            return "ACCOUNT_LOCKED", "Lichess hesabı kapatılmış veya kilitli görünüyor."
+        if errs_txt:
+            return "LOGIN_FAILED", f"Lichess giriş hatası: {errs_txt[:150]}"
+        return "", ""
+
     def login(self):
         DASHBOARD.update(status="Lichess oturumu açılıyor...", status_tone="")
+        if self.env_cookies:
+            try:
+                parsed_c = json.loads(self.env_cookies)
+                if not isinstance(parsed_c, list) or not parsed_c:
+                    raise ValueError("Liste değil")
+            except Exception:
+                raise AccountAuthError(
+                    "INVALID_COOKIES",
+                    "Lichess çerez (Cookie) verisi geçerli JSON formatında değil! Hesap sekmesinden düzeltin.",
+                    "Lichess.org",
+                )
+
         if not self.env_cookies and (not self.username or not self.password):
-            raise RuntimeError("LICHESS_USERNAME/LICHESS_PASSWORD veya LICHESS_COOKIES eksik.")
+            raise AccountAuthError(
+                "MISSING_CREDENTIALS",
+                "Lichess kullanıcı adı ve şifre (veya çerez) eksik! Hesap sekmesinden bilgilerinizi girip kaydedin.",
+                "Lichess.org",
+            )
         if self.load_cached_cookies(self.env_cookies):
+            DASHBOARD.update(last_error=None)
             dismiss_popups_and_banners(self.page, self.is_game_over)
             return
+
+        if not self.username or not self.password:
+            raise AccountAuthError(
+                "COOKIES_EXPIRED",
+                "Lichess çerezlerinin süresi dolmuş veya geçersiz! Hesap sekmesinden yeni çerez veya kullanıcı adı/şifre girin.",
+                "Lichess.org",
+            )
 
         log("[*] Lichess.org giriş sayfasına gidiliyor...")
         self.page.goto("https://lichess.org/login", wait_until="domcontentloaded", timeout=40000)
@@ -6598,13 +7582,16 @@ class LichessAdapter(BaseSiteAdapter):
         self.pass_cf_if_needed()
         dismiss_popups_and_banners(self.page, self.is_game_over)
         if self.is_logged_in_dom():
+            DASHBOARD.update(last_error=None)
             self.save_session()
             return
 
+        last_err_code, last_err_msg = "", ""
         for attempt in range(1, 4):
             log(f"[*] Lichess giriş denemesi {attempt}/3...")
             self.pass_cf_if_needed()
             if self.is_logged_in_dom():
+                DASHBOARD.update(last_error=None)
                 self.save_session()
                 return
 
@@ -6624,15 +7611,27 @@ class LichessAdapter(BaseSiteAdapter):
                     self.pass_cf_if_needed()
                 if "/login" not in self.page.url and self.is_logged_in_dom():
                     log(f"[+] Lichess girişi başarılı: {self.page.url}")
+                    DASHBOARD.update(last_error=None)
                     self.save_session()
                     dismiss_popups_and_banners(self.page, self.is_game_over)
                     return
+                err_code, err_msg = self._read_lichess_login_error()
+                if err_code in ("INVALID_CREDENTIALS", "TWO_FACTOR_REQUIRED", "ACCOUNT_LOCKED"):
+                    save_debug_screenshot(self.page, "debug_login_error.png")
+                    raise AccountAuthError(err_code, err_msg, "Lichess.org")
                 time.sleep(0.5)
 
+            err_code, err_msg = self._read_lichess_login_error()
+            if err_code:
+                last_err_code, last_err_msg = err_code, err_msg
             time.sleep(2.0)
 
-        self.page.screenshot(path="debug_login_error.png")
-        raise RuntimeError("Lichess girişi tamamlanamadı (LICHESS_COOKIES eklemeniz önerilir).")
+        save_debug_screenshot(self.page, "debug_login_error.png")
+        raise AccountAuthError(
+            last_err_code or "LOGIN_FAILED",
+            last_err_msg or "Lichess girişi tamamlanamadı! Kullanıcı adı/şifrenizi kontrol edin (gerekirse çerez kullanın).",
+            "Lichess.org",
+        )
 
     def is_in_active_round_dom(self) -> bool:
         return bool(safe_evaluate(self.page, """
@@ -6807,7 +7806,7 @@ class LichessAdapter(BaseSiteAdapter):
                 self.try_accept_incoming_challenge("")
                 time.sleep(0.7)
             else:
-                self.page.screenshot(path="debug_friendly_link_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_link_timeout.png")
                 raise RuntimeError("Lichess davet linki ile maç başlatılamadı (zaman aşımı).")
 
         elif mode == "friend_challenge":
@@ -6909,7 +7908,7 @@ class LichessAdapter(BaseSiteAdapter):
                 self.try_accept_incoming_challenge(friend_user)
                 time.sleep(0.7)
             else:
-                self.page.screenshot(path="debug_friendly_challenge_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_challenge_timeout.png")
                 raise RuntimeError(f"{friend_user} Lichess davetini 4 dakika içinde kabul etmedi.")
 
         else:
@@ -6935,7 +7934,7 @@ class LichessAdapter(BaseSiteAdapter):
                 self.try_accept_incoming_challenge(filter_user)
                 time.sleep(0.8)
             else:
-                self.page.screenshot(path="debug_friendly_accept_timeout.png")
+                save_debug_screenshot(self.page, "debug_friendly_accept_timeout.png")
                 raise RuntimeError("5 dakika içinde Lichess dostluk daveti alınamadı.")
 
         time.sleep(0.8)
@@ -6974,7 +7973,7 @@ class LichessAdapter(BaseSiteAdapter):
                 return cur
             time.sleep(0.35)
 
-        self.page.screenshot(path="debug_after_play_click.png")
+        save_debug_screenshot(self.page, "debug_after_play_click.png")
         raise RuntimeError(f"Lichess eşleşme zaman aşımı: {self.page.url}")
 
     def detect_player_color(self) -> chess.Color:
@@ -7448,10 +8447,19 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         DASHBOARD.update_board(board, orientation)
         log(f"[+] Maç sona erdi -> {summary}")
 
+        # İptal edilmemiş gerçek maçları haftalık kotadan düş
+        if outcome != "İptal" and len(board.move_stack) >= 2:
+            my_detected = str(DASHBOARD.state.get("my_name") or "").strip()
+            if my_detected:
+                QUOTA.configure_identities(site_key=SITE, chess_user=my_detected)
+            q_used, q_rem = QUOTA.record_game_played()
+            DASHBOARD.update(quota_used=q_used, quota_limit=QUOTA.limit)
+            if not QUOTA.exempt and QUOTA.limit > 0:
+                log(f"[*] Haftalık oyun kotası: {q_used}/{QUOTA.limit} (kalan: {q_rem})")
         DASHBOARD.publish_live_state_async()
         FCM.send_result_async(last_res_obj)
         try:
-            adapter.page.screenshot(path=f"debug_gameover_{int(time.time())}.png")
+            save_debug_screenshot(adapter.page, f"debug_gameover_{int(time.time())}.png")
         except Exception:
             pass
 
@@ -7602,11 +8610,73 @@ def build_adapter(context, page, mouse: HumanMouse) -> BaseSiteAdapter:
 
 
 def main():
+    global USER_CREDS_OVERRIDE
+    acc_str = f" | Hesap: {ACCOUNT_ID}" if ACCOUNT_ID else ""
     mode_str = f" | Mod: {GAME_MODE}" + (f" ({FRIEND_TARGET})" if FRIEND_TARGET else "") if GAME_MODE != "normal" else ""
     log(
-        f"[*] Site: {SITE} | Süre: {TIME_CONTROL} | Maç: {MAX_GAMES} | "
+        f"[*] Site: {SITE}{acc_str} | Süre: {TIME_CONTROL} | Maç: {MAX_GAMES} | "
         f"Doğruluk: %{ACCURACY_PROFILE} | Düşünme: {MIN_THINK_SEC:.1f}s - {MAX_THINK_SEC:.1f}s{mode_str}"
     )
+    if CREDS_BLOB:
+        try:
+            dec_obj = decrypt_creds_blob(CREDS_BLOB, PANEL_TOKEN_ENV)
+            USER_CREDS_OVERRIDE = dec_obj if isinstance(dec_obj, dict) else {}
+            log("[+] Kullanıcıya özel şifreli hesap bilgileri çözüldü (bellekte).")
+        except AccountAuthError as aexc:
+            err_obj = {
+                "id": int(time.time()),
+                "at": int(time.time()),
+                "type": "auth",
+                "code": aexc.code,
+                "site": aexc.site or SITE,
+                "account_id": ACCOUNT_ID or "default",
+                "message": aexc.user_message,
+            }
+            DASHBOARD.update(status=f"Hesap Hatası: {aexc.user_message}", status_tone="loss", last_error=err_obj)
+            log(f"[!] Hesap hatası: {aexc.user_message}")
+            try:
+                DASHBOARD._publish_to_github_pages("", online=False)
+            except Exception:
+                pass
+            FCM.send_error_sync(err_obj)
+            raise
+    # 1. Aşama Kota Kontrolü (Tarayıcı açmadan önce: hesap + IP + cihaz + bilinen satranç adı)
+    early_chess_u = (
+        str(USER_CREDS_OVERRIDE.get("lu") or os.getenv("LICHESS_USERNAME") or "")
+        if "lichess" in SITE
+        else str(USER_CREDS_OVERRIDE.get("cu") or os.getenv("CHESS_USERNAME") or "")
+    ).strip()
+    QUOTA.configure_identities(
+        site_key=SITE,
+        account_id=ACCOUNT_ID or "default",
+        chess_user=early_chess_u if "@" not in early_chess_u else "",
+        client_ip=str(USER_CREDS_OVERRIDE.get("ip") or ""),
+        device_id=str(USER_CREDS_OVERRIDE.get("dev") or ""),
+    )
+    try:
+        allowed_games = QUOTA.check_and_enforce(MAX_GAMES)
+        DASHBOARD.update(max_games=allowed_games, quota_used=QUOTA.used, quota_limit=QUOTA.limit)
+        if allowed_games < MAX_GAMES:
+            log(f"[*] Haftalık kota nedeniyle maç sayısı {MAX_GAMES} -> {allowed_games} olarak sınırlandı ({QUOTA.used}/{QUOTA.limit}).")
+    except QuotaExceededError as qexc:
+        err_obj = {
+            "id": int(time.time()),
+            "at": int(time.time()),
+            "type": "quota",
+            "code": qexc.code,
+            "site": qexc.site or SITE,
+            "account_id": ACCOUNT_ID or "default",
+            "message": qexc.user_message,
+        }
+        DASHBOARD.update(status=f"Kota Dolu: {qexc.user_message}", status_tone="loss", last_error=err_obj, quota_used=qexc.used, quota_limit=qexc.limit)
+        log(f"[!] {qexc.user_message}")
+        try:
+            DASHBOARD._publish_to_github_pages("", online=False)
+        except Exception:
+            pass
+        FCM.send_error_sync(err_obj)
+        return
+
     DASHBOARD.start()
 
     engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
@@ -7634,11 +8704,23 @@ def main():
         try:
             adapter.login()
             logged_in = True
+            # 2. Aşama Kota Kontrolü (Gerçek giriş yapılan satranç kullanıcı adıyla kesin doğrulama!)
+            real_chess_user = adapter.detect_logged_in_username()
+            if real_chess_user:
+                QUOTA.configure_identities(site_key=SITE, chess_user=real_chess_user)
+            cur_req = int(DASHBOARD.get_config("max_games", MAX_GAMES))
+            allowed_after = QUOTA.check_and_enforce(cur_req)
+            DASHBOARD.update(max_games=allowed_after, quota_used=QUOTA.used, quota_limit=QUOTA.limit)
+            if allowed_after < cur_req:
+                log(f"[*] Satranç hesabı haftalık kotası gereği maç sayısı {cur_req} -> {allowed_after} yapıldı ({QUOTA.used}/{QUOTA.limit}).")
             prev_url = ""
             game_idx = 0
             while not DASHBOARD.is_stop_requested():
                 cur_max = int(DASHBOARD.get_config("max_games", MAX_GAMES))
                 if game_idx >= cur_max:
+                    break
+                if game_idx > 0 and not QUOTA.exempt and QUOTA.limit > 0 and QUOTA.remaining <= 0:
+                    log(f"[*] Haftalık {QUOTA.limit} oyun limitine ulaşıldı, yeni maç başlatılmıyor.")
                     break
                 game_idx += 1
                 DASHBOARD.update(game_idx=game_idx)
@@ -7671,14 +8753,59 @@ def main():
                 while time.time() < end_wait and not DASHBOARD.is_stop_requested():
                     time.sleep(0.5)
                 DASHBOARD.update(status="Tüm maçlar tamamlandı", status_tone="win")
+        except QuotaExceededError as qexc:
+            err_obj = {
+                "id": int(time.time()),
+                "at": int(time.time()),
+                "type": "quota",
+                "code": qexc.code,
+                "site": qexc.site or adapter.site_name,
+                "account_id": ACCOUNT_ID or "default",
+                "message": qexc.user_message,
+            }
+            DASHBOARD.update(status=f"Kota Dolu: {qexc.user_message}", status_tone="loss", last_error=err_obj, quota_used=qexc.used, quota_limit=qexc.limit)
+            log(f"[!] {qexc.user_message}")
+            FCM.send_error_sync(err_obj)
+            time.sleep(2.0)
+            return
+        except AccountAuthError as aexc:
+            err_obj = {
+                "id": int(time.time()),
+                "at": int(time.time()),
+                "type": "auth",
+                "code": aexc.code,
+                "site": aexc.site or adapter.site_name,
+                "account_id": ACCOUNT_ID or "default",
+                "message": aexc.user_message,
+            }
+            DASHBOARD.update(status=f"Hesap Hatası: {aexc.user_message}", status_tone="loss", last_error=err_obj)
+            log(f"[!] Hesap/Giriş hatası: {aexc.user_message}")
+            try:
+                save_debug_screenshot(page, "debug_auth_error.png")
+            except Exception:
+                pass
+            FCM.send_error_sync(err_obj)
+            time.sleep(3.0)
+            raise
         except Exception as exc:
-            DASHBOARD.update(status=f"Hata: {exc}", status_tone="loss")
+            err_obj = {
+                "id": int(time.time()),
+                "at": int(time.time()),
+                "type": "runtime",
+                "code": "RUNTIME_ERROR",
+                "site": adapter.site_name,
+                "account_id": ACCOUNT_ID or "default",
+                "message": str(exc)[:220],
+            }
+            DASHBOARD.update(status=f"Hata: {exc}", status_tone="loss", last_error=err_obj)
             log(f"[!] Hata oluştu: {exc}")
             traceback.print_exc()
             try:
-                page.screenshot(path="debug_runtime_error.png")
+                save_debug_screenshot(page, "debug_runtime_error.png")
             except Exception:
                 pass
+            FCM.send_error_sync(err_obj)
+            time.sleep(2.5)
             raise
         finally:
             if logged_in:
