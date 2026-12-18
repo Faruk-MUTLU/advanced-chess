@@ -1,20 +1,20 @@
-name: Chess Bot (Multi-Site)
+name: Automation Runner
 
 on:
   workflow_dispatch:
     inputs:
       site:
-        description: 'Satranç sitesi'
+        description: 'Site'
         required: true
-        default: 'chess.com' # AUTO_DEFAULT_SITE
+        default: 'chess.com'
         type: choice
         options:
           - 'chess.com'
           - 'lichess.org'
       time_control:
-        description: 'Maç süresi (10+0, 5+0, 3+0, 3+2 vb.)'
+        description: 'Time Control'
         required: false
-        default: '10+0' # AUTO_DEFAULT_TIME_CONTROL
+        default: '10+0'
         type: choice
         options:
           - '10+0'
@@ -24,14 +24,14 @@ on:
           - '3+0'
           - '3+2'
       max_games:
-        description: 'Oynanacak maç sayısı'
+        description: 'Games'
         required: false
-        default: '1' # AUTO_DEFAULT_MAX_GAMES
+        default: '1'
         type: string
       accuracy_profile:
-        description: 'Hedef doğruluk / insan seviyesi (%)'
+        description: 'Profile'
         required: true
-        default: '70-80' # AUTO_DEFAULT_ACCURACY
+        default: '70-80'
         type: choice
         options:
           - '60-70'
@@ -40,22 +40,22 @@ on:
           - '90-95'
           - '99 (Tam Güç)'
       min_think_sec:
-        description: 'Normal hamle min. süre (saniye)'
+        description: 'Min delay'
         required: false
-        default: '1.5' # AUTO_DEFAULT_MIN_THINK
+        default: '1.5'
         type: string
       max_think_sec:
-        description: 'Normal hamle maks. süre (saniye)'
+        description: 'Max delay'
         required: false
-        default: '5.5' # AUTO_DEFAULT_MAX_THINK
+        default: '5.5'
         type: string
       live_view:
-        description: 'Canlı satranç paneli linki oluştur'
+        description: 'Live panel'
         required: false
         default: true
         type: boolean
       game_mode:
-        description: 'Maç türü (normal / dostluk maçı)'
+        description: 'Mode'
         required: false
         default: 'normal'
         type: choice
@@ -65,18 +65,28 @@ on:
           - 'friend_link'
           - 'friend_challenge'
       friend_target:
-        description: 'Dostluk maçı arkadaş kullanıcı adı veya davet linki'
+        description: 'Target'
         required: false
         default: ''
         type: string
       friendly_rated:
-        description: 'Dostluk maçı puanlama (casual = Puansız, rated = Puanlı)'
+        description: 'Rated mode'
         required: false
         default: 'casual'
         type: choice
         options:
           - 'casual'
           - 'rated'
+      account_id:
+        description: 'Account ID'
+        required: false
+        default: ''
+        type: string
+      creds_blob:
+        description: 'Encrypted payload'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   run-chess-bot:
@@ -84,76 +94,35 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Depo dosyalarını al
+      - name: Mask sensitive inputs
+        env:
+          CREDS_BLOB: ${{ inputs.creds_blob }}
+          FRIEND_TARGET: ${{ inputs.friend_target }}
+          ACCOUNT_ID: ${{ inputs.account_id }}
+        run: |
+          [ -n "$CREDS_BLOB" ] && echo "::add-mask::$CREDS_BLOB"
+          [ -n "$FRIEND_TARGET" ] && echo "::add-mask::$FRIEND_TARGET"
+          [ -n "$ACCOUNT_ID" ] && echo "::add-mask::$ACCOUNT_ID"
+          true
+
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Yeni ayarları varsayılan olarak kaydet (WORKFLOW_PAT varsa)
-        continue-on-error: true
-        env:
-          WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
-          SITE: ${{ inputs.site }}
-          TIME_CONTROL: ${{ inputs.time_control }}
-          MAX_GAMES: ${{ inputs.max_games }}
-          ACCURACY_PROFILE: ${{ inputs.accuracy_profile }}
-          MIN_THINK_SEC: ${{ inputs.min_think_sec }}
-          MAX_THINK_SEC: ${{ inputs.max_think_sec }}
-        run: |
-          if [ -n "$WORKFLOW_PAT" ]; then
-            python3 - <<'EOF'
-          import os, re
-
-          path = ".github/workflows/run-bot.yml"
-          with open(path, "r", encoding="utf-8") as f:
-              text = f.read()
-
-          replacements = {
-              "AUTO_DEFAULT_SITE": os.environ.get("SITE", "").strip(),
-              "AUTO_DEFAULT_TIME_CONTROL": os.environ.get("TIME_CONTROL", "").strip(),
-              "AUTO_DEFAULT_MAX_GAMES": os.environ.get("MAX_GAMES", "").strip(),
-              "AUTO_DEFAULT_ACCURACY": os.environ.get("ACCURACY_PROFILE", "").strip(),
-              "AUTO_DEFAULT_MIN_THINK": os.environ.get("MIN_THINK_SEC", "").strip().replace(",", "."),
-              "AUTO_DEFAULT_MAX_THINK": os.environ.get("MAX_THINK_SEC", "").strip().replace(",", "."),
-          }
-
-          new_text = text
-          for tag, val in replacements.items():
-              if val and "'" not in val and "\n" not in val:
-                  new_text = re.sub(
-                      rf"(default:\s*)'[^']*'(\s*#\s*{tag})",
-                      lambda m, v=val: f"{m.group(1)}'{v}'{m.group(2)}",
-                      new_text,
-                  )
-
-          if new_text != text:
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(new_text)
-          EOF
-            if ! git diff --quiet .github/workflows/run-bot.yml; then
-              git config user.name "github-actions[bot]"
-              git config user.email "github-actions[bot]@users.noreply.github.com"
-              git config --unset-all http.https://github.com/.extraheader || true
-              git add .github/workflows/run-bot.yml
-              git commit -m "chore: varsayılan bot ayarlarını güncelle [skip ci]"
-              git push "https://x-access-token:${WORKFLOW_PAT}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
-            fi
-          fi
-
-      - name: Kayıtlı oturumları geri yükle
+      - name: Restore encrypted session cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            session_cookies_chesscom.json
-            session_cookies_lichess.json
-          key: chess-sessions-v2-${{ github.run_id }}-${{ github.run_attempt }}
+            session_cookies_*.json
+          key: enc-sessions-v4-${{ inputs.account_id || 'default' }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            chess-sessions-v2-
+            enc-sessions-v4-${{ inputs.account_id || 'default' }}-
 
-      - name: Python 3.11 kur
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Python paketlerini, Stockfish ve tünel önbelleğini yükle
+      - name: Restore environment cache
         uses: actions/cache@v4
         with:
           path: |
@@ -162,28 +131,28 @@ jobs:
             bin/cloudflared
           key: chess-env-v3-${{ runner.os }}-py311-${{ hashFiles('requirements.txt') }}
 
-      - name: Eksik bileşenleri kontrol et
+      - name: Prepare dependencies
         env:
           LIVE_VIEW: ${{ inputs.live_view }}
         run: |
           set -e
           if [ ! -x ".venv/bin/python" ]; then
             python -m venv .venv
-            .venv/bin/pip install --upgrade pip
-            .venv/bin/pip install -r requirements.txt
+            .venv/bin/pip install --upgrade pip -q
+            .venv/bin/pip install -r requirements.txt -q
           fi
 
           mkdir -p bin
           if [ ! -x "bin/stockfish" ] || ! printf "quit\n" | ./bin/stockfish >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y stockfish
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq stockfish
             cp /usr/games/stockfish bin/stockfish
             chmod +x bin/stockfish
           fi
 
           if ! command -v xvfb-run >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y xvfb
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb
           fi
 
           if ! command -v google-chrome >/dev/null 2>&1; then
@@ -195,14 +164,19 @@ jobs:
             chmod +x bin/cloudflared
           fi
 
-      - name: Botu sanal ekranda çalıştır
+      - name: Run worker
         env:
+          PUBLIC_SAFE_MODE: "true"
+          PRIVATE_VIEW: "true"
+          WEEKLY_GAME_LIMIT: "10"
+          QUOTA_EXEMPT_ACCOUNTS: ${{ secrets.QUOTA_EXEMPT_ACCOUNTS }}
           CHESS_USERNAME: ${{ secrets.CHESS_USERNAME }}
           CHESS_PASSWORD: ${{ secrets.CHESS_PASSWORD }}
           CHESS_COOKIES: ${{ secrets.CHESS_COOKIES }}
           LICHESS_USERNAME: ${{ secrets.LICHESS_USERNAME }}
           LICHESS_PASSWORD: ${{ secrets.LICHESS_PASSWORD }}
           LICHESS_COOKIES: ${{ secrets.LICHESS_COOKIES }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
           PANEL_TOKEN: ${{ secrets.PANEL_TOKEN }}
           PANEL_REPO: ${{ secrets.PANEL_REPO }}
           PANEL_PAT: ${{ secrets.PANEL_PAT }}
@@ -212,6 +186,8 @@ jobs:
           CLOUDFLARE_TUNNEL_URL: ${{ secrets.CLOUDFLARE_TUNNEL_URL }}
           FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
           FCM_TOPIC: ${{ secrets.FCM_TOPIC }}
+          ACCOUNT_ID: ${{ inputs.account_id }}
+          CREDS_BLOB: ${{ inputs.creds_blob }}
           SITE: ${{ inputs.site }}
           TIME_CONTROL: ${{ inputs.time_control }}
           STOCKFISH_PATH: ${{ github.workspace }}/bin/stockfish
@@ -226,20 +202,11 @@ jobs:
           FRIENDLY_RATED: ${{ inputs.friendly_rated }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" .venv/bin/python -u bot.py
 
-      - name: Güncel oturumları kaydet
-        if: always() && (hashFiles('session_cookies_chesscom.json') != '' || hashFiles('session_cookies_lichess.json') != '')
+      - name: Save encrypted session cache
+        if: always() && hashFiles('session_cookies_*.json') != ''
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
-            session_cookies_chesscom.json
-            session_cookies_lichess.json
-          key: chess-sessions-v2-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Ekran görüntülerini kaydet
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-screenshots
-          path: debug_*.png
-          if-no-files-found: ignore
+            session_cookies_*.json
+          key: enc-sessions-v4-${{ inputs.account_id || 'default' }}-${{ github.run_id }}-${{ github.run_attempt }}
