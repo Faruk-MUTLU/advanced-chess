@@ -18,7 +18,7 @@ import datetime
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import chess
 import chess.engine
 from patchright.sync_api import sync_playwright
@@ -68,6 +68,7 @@ CF_TUNNEL_TOKEN = (os.getenv("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
 CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
 FCM_SERVICE_ACCOUNT_JSON = (os.getenv("FCM_SERVICE_ACCOUNT_JSON") or "").strip()
 WORKER_URL = (os.getenv("WORKER_URL") or "").strip().rstrip("/")
+PROXY_URL = (os.getenv("PROXY_URL") or "").strip()
 
 
 def sanitize_account_id(raw: str) -> str:
@@ -4774,19 +4775,67 @@ def parse_clock_text(text: str | None) -> tuple[float | None, str]:
     return sec, f"{m.group(1)}:{m.group(2)}"
 
 
+def build_playwright_proxy(raw_proxy: str) -> dict | None:
+    """PROXY_URL değerini (http://user:pass@host:port, socks5://..., host:port:user:pass) Playwright formatına çevirir."""
+    s = (raw_proxy or "").strip()
+    if not s:
+        return None
+    if "://" not in s:
+        parts = s.split(":")
+        if len(parts) == 4:
+            host, port, user, pwd = parts
+            cfg = {"server": f"http://{host}:{port}"}
+            if user:
+                cfg["username"] = user
+            if pwd:
+                cfg["password"] = pwd
+            return cfg
+        s = "http://" + s
+
+    parsed = urlparse(s)
+    if not parsed.hostname:
+        return None
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https", "socks5", "socks4"):
+        scheme = "http"
+    server = f"{scheme}://{parsed.hostname}"
+    if parsed.port:
+        server += f":{parsed.port}"
+    cfg = {"server": server}
+    if parsed.username is not None:
+        cfg["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        cfg["password"] = unquote(parsed.password)
+    return cfg
+
+
 def apply_raw_cookies(context, raw_cookies: list, default_domain: str) -> bool:
     cleaned = []
+    base_host = f"www.{default_domain.lstrip('.')}" if "chess.com" in default_domain else default_domain.lstrip(".")
     for c in raw_cookies:
-        if "name" not in c or "value" not in c:
+        if not isinstance(c, dict) or "name" not in c or "value" not in c:
             continue
-        cookie = {
-            "name": c["name"],
-            "value": c["value"],
-            "domain": c.get("domain", default_domain),
-            "path": c.get("path", "/"),
-            "httpOnly": bool(c.get("httpOnly", False)),
-            "secure": bool(c.get("secure", True)),
-        }
+        name = str(c["name"]).strip()
+        value = str(c["value"])
+        if not name:
+            continue
+        if name.startswith("__Host-"):
+            cookie = {
+                "name": name,
+                "value": value,
+                "url": f"https://{base_host}/",
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure": True,
+            }
+        else:
+            cookie = {
+                "name": name,
+                "value": value,
+                "domain": c.get("domain", default_domain) or default_domain,
+                "path": c.get("path", "/") or "/",
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure": bool(c.get("secure", True)),
+            }
         exp = c.get("expires")
         if isinstance(exp, (int, float)) and exp > 0:
             cookie["expires"] = exp
@@ -4797,8 +4846,18 @@ def apply_raw_cookies(context, raw_cookies: list, default_domain: str) -> bool:
 
     if not cleaned:
         return False
-    context.add_cookies(cleaned)
-    return True
+    try:
+        context.add_cookies(cleaned)
+        return True
+    except Exception:
+        added = 0
+        for item in cleaned:
+            try:
+                context.add_cookies([item])
+                added += 1
+            except Exception:
+                pass
+        return added > 0
 
 
 # ===================== SİTE ADAPTÖRLERİ (ORTAK CLOUDFLARE DESTEKLİ) =====================
@@ -5176,6 +5235,32 @@ class BaseSiteAdapter:
     def detect_logged_in_username(self) -> str:
         return ""
 
+    def _sync_cookies_to_worker(self, cookies: list):
+        """Tazelenmiş oturum çerezlerini kullanıcının şifreli Cloudflare bulut kaydına geri yazar."""
+        if not WORKER_URL or not PANEL_TOKEN_ENV or not ACCOUNT_ID or not cookies:
+            return
+        try:
+            payload = {
+                "account_id": ACCOUNT_ID,
+                "site": self.site_name.lower(),
+                "cookies": json.dumps(cookies, ensure_ascii=False, separators=(",", ":")),
+            }
+            req = urllib.request.Request(
+                f"{WORKER_URL}/internal/cookies",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Internal-Secret": PANEL_TOKEN_ENV,
+                    "User-Agent": "chess-bot-worker-client",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    log(f"[+] {self.site_name} çerezleri bulut hesabına otomatik senkronize edildi.")
+        except Exception as e:
+            log(f"[*] Bulut çerez senkronizasyonu atlandı: {e}")
+
     def save_session(self):
         try:
             cookies = self.context.cookies([self.base_url])
@@ -5189,11 +5274,21 @@ class BaseSiteAdapter:
                     with open(self.session_file, "w", encoding="utf-8") as f:
                         json.dump(cookies, f)
                     log(f"[+] {self.site_name} oturumu kaydedildi ({len(cookies)} çerez).")
+                self._sync_cookies_to_worker(cookies)
         except Exception as e:
             log(f"[!] Oturum kaydetme hatası: {e}")
 
     def load_cached_cookies(self, env_cookies: str) -> bool:
         sources = []
+        # 1) Öncelik: kullanıcının bulutta (uygulama içi WebView veya manuel) kaydettiği en güncel çerezler
+        if env_cookies:
+            try:
+                data = json.loads(env_cookies)
+                if isinstance(data, list) and data:
+                    sources.append(("bulut oturum çerezleri", data))
+            except Exception:
+                pass
+        # 2) Yedek: önceki çalışmadan kalan şifreli oturum önbelleği
         if os.path.exists(self.session_file):
             try:
                 with open(self.session_file, "r", encoding="utf-8") as f:
@@ -5208,13 +5303,6 @@ class BaseSiteAdapter:
                             log("[*] Şifreli oturum önbelleği çözülemedi, yeni giriş yapılacak.")
                 elif isinstance(data, list) and data:
                     sources.append(("kayıtlı oturum (cache)", data))
-            except Exception:
-                pass
-        if env_cookies:
-            try:
-                data = json.loads(env_cookies)
-                if isinstance(data, list) and data:
-                    sources.append(("secret çerezleri", data))
             except Exception:
                 pass
 
@@ -8681,20 +8769,27 @@ def main():
 
     engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 
+    proxy_cfg = build_playwright_proxy(PROXY_URL)
+    if proxy_cfg:
+        log("[*] Proxy bağlantısı aktif (PROXY_URL üzerinden çıkış yapılıyor).")
+
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir="/tmp/chrome_profile",
-            channel="chrome",
-            headless=False,
-            no_viewport=True,
-            args=[
+        launch_kwargs = {
+            "user_data_dir": "/tmp/chrome_profile",
+            "channel": "chrome",
+            "headless": False,
+            "no_viewport": True,
+            "args": [
                 "--start-maximized",
                 "--disable-notifications",
                 "--disable-infobars",
                 "--disable-quic",
                 "--disable-dev-shm-usage",
             ],
-        )
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+        context = p.chromium.launch_persistent_context(**launch_kwargs)
         page = context.pages[0] if context.pages else context.new_page()
         mouse = HumanMouse(page)
         adapter = build_adapter(context, page, mouse)
