@@ -6,6 +6,7 @@ import math
 import random
 import re
 import secrets
+import shutil
 import string
 import subprocess
 import threading
@@ -69,6 +70,10 @@ CF_TUNNEL_URL = (os.getenv("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
 FCM_SERVICE_ACCOUNT_JSON = (os.getenv("FCM_SERVICE_ACCOUNT_JSON") or "").strip()
 WORKER_URL = (os.getenv("WORKER_URL") or "").strip().rstrip("/")
 PROXY_URL = (os.getenv("PROXY_URL") or "").strip()
+CAPTCHA_API_KEY = (os.getenv("CAPTCHA_API_KEY") or "").strip()
+CAPTCHA_PROVIDER = (os.getenv("CAPTCHA_PROVIDER") or "").strip().lower()
+if not CAPTCHA_PROVIDER and CAPTCHA_API_KEY:
+    CAPTCHA_PROVIDER = "capsolver" if CAPTCHA_API_KEY.upper().startswith("CAP-") else "2captcha"
 
 
 def sanitize_account_id(raw: str) -> str:
@@ -4414,6 +4419,48 @@ class HumanMouse:
         time.sleep(random.uniform(0.03, 0.09))
         self.page.mouse.up()
 
+    def os_click_at(self, tx: float, ty: float) -> bool:
+        """Xvfb üzerinde gerçek X11 (OS seviyesi) fare hareketi ve tıklaması yapar (Turnstile için)."""
+        if not os.getenv("DISPLAY") or not shutil.which("xdotool"):
+            return False
+        try:
+            metrics = safe_evaluate(self.page, """
+            () => ({
+                sx: window.screenX || window.screenLeft || 0,
+                sy: window.screenY || window.screenTop || 0,
+                ow: window.outerWidth || window.innerWidth || 1280,
+                oh: window.outerHeight || window.innerHeight || 800,
+                iw: window.innerWidth || 1280,
+                ih: window.innerHeight || 800
+            })
+            """, default=None)
+            if not isinstance(metrics, dict):
+                return False
+            border_x = max(0.0, (float(metrics["ow"]) - float(metrics["iw"])) / 2.0)
+            chrome_top = max(0.0, float(metrics["oh"]) - float(metrics["ih"]) - border_x)
+            sx = int(round(float(metrics["sx"]) + border_x + tx))
+            sy = int(round(float(metrics["sy"]) + chrome_top + ty))
+            if sx < 0 or sy < 0:
+                return False
+            # Kısa insanî yaklaşma adımlarıyla X11 imlecini hedefe taşı ve tıkla
+            start_x = max(5, sx - random.randint(45, 95))
+            start_y = max(5, sy + random.randint(-35, 35))
+            steps = 7
+            for i in range(1, steps + 1):
+                u = i / steps
+                ix = int(round(start_x + (sx - start_x) * u + (random.uniform(-2, 2) if i < steps else 0)))
+                iy = int(round(start_y + (sy - start_y) * u + (random.uniform(-2, 2) if i < steps else 0)))
+                subprocess.run(["xdotool", "mousemove", "--sync", str(ix), str(iy)], timeout=3, check=False)
+                time.sleep(random.uniform(0.012, 0.028))
+            time.sleep(random.uniform(0.04, 0.10))
+            subprocess.run(["xdotool", "mousedown", "1"], timeout=3, check=False)
+            time.sleep(random.uniform(0.045, 0.105))
+            subprocess.run(["xdotool", "mouseup", "1"], timeout=3, check=False)
+            self.x, self.y = tx, ty
+            return True
+        except Exception:
+            return False
+
     def idle_drift(self, board_box: dict | None):
         if not board_box or random.random() > 0.25:
             return
@@ -4949,7 +4996,34 @@ def build_playwright_proxy(raw_proxy: str) -> dict | None:
     return cfg
 
 
+CF_BOUND_COOKIE_NAMES = frozenset({
+    "cf_clearance", "__cf_bm", "_cfuvid", "__cflb", "cf_use_ob", "__cfruid",
+})
+
+
+def is_cloudflare_bound_cookie(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in CF_BOUND_COOKIE_NAMES or low.startswith("cf_chl")
+
+
+def strip_cloudflare_cookies(raw_cookies: list) -> tuple[list, int]:
+    """Başka IP/cihaza kilitli Cloudflare çerezlerini ayıklar (IP uyuşmazlığından doğan Turnstile döngüsünü önler)."""
+    kept = []
+    removed = 0
+    for c in raw_cookies or []:
+        if not isinstance(c, dict):
+            continue
+        if is_cloudflare_bound_cookie(str(c.get("name") or "")):
+            removed += 1
+            continue
+        kept.append(c)
+    return kept, removed
+
+
 def apply_raw_cookies(context, raw_cookies: list, default_domain: str) -> bool:
+    raw_cookies, removed_cf = strip_cloudflare_cookies(raw_cookies)
+    if removed_cf > 0:
+        log(f"[*] Eski IP/cihaza kilitli {removed_cf} Cloudflare çerezi temizlendi.")
     cleaned = []
     base_host = f"www.{default_domain.lstrip('.')}" if "chess.com" in default_domain else default_domain.lstrip(".")
     for c in raw_cookies:
@@ -5284,6 +5358,175 @@ class BaseSiteAdapter:
         }
         """, default=None)
 
+    def clear_cf_cookies_in_context(self):
+        """Tarayıcıdaki yalnızca Cloudflare doğrulama çerezlerini temizler; site oturumunu korur."""
+        try:
+            all_c = self.context.cookies([self.base_url])
+            kept, removed = strip_cloudflare_cookies(all_c)
+            if removed > 0:
+                self.context.clear_cookies()
+                if kept:
+                    apply_raw_cookies(self.context, kept, self.cookie_domain)
+                log(f"[*] Takılan doğrulama için {removed} Cloudflare çerezi sıfırlandı (oturum korundu).")
+        except Exception:
+            pass
+
+    def _extract_turnstile_params(self) -> dict:
+        res = safe_evaluate(self.page, """
+        () => {
+            if (Array.isArray(window.__cbTsList) && window.__cbTsList.length > 0) {
+                const last = window.__cbTsList[window.__cbTsList.length - 1];
+                if (last && last.sitekey) {
+                    return {
+                        sitekey: String(last.sitekey),
+                        action: String(last.action || ''),
+                        cdata: String(last.cData || ''),
+                        pagedata: String(last.chlPageData || '')
+                    };
+                }
+            }
+            const el = document.querySelector('[data-sitekey]');
+            if (el) {
+                return {
+                    sitekey: el.getAttribute('data-sitekey') || '',
+                    action: el.getAttribute('data-action') || '',
+                    cdata: el.getAttribute('data-cdata') || '',
+                    pagedata: ''
+                };
+            }
+            return {};
+        }
+        """, default={})
+        if isinstance(res, dict) and res.get("sitekey"):
+            return res
+        try:
+            for fr in self.page.frames:
+                u = fr.url or ""
+                if "challenges.cloudflare.com" in u or "turnstile" in u:
+                    m = re.search(r"/(0x[0-9A-Za-z_-]{16,})/", u)
+                    if m:
+                        return {"sitekey": m.group(1), "action": "", "cdata": "", "pagedata": ""}
+        except Exception:
+            pass
+        return {}
+
+    def _inject_turnstile_token(self, token: str) -> bool:
+        return bool(safe_evaluate(self.page, f"""
+        () => {{
+            const tok = {json.dumps(token)};
+            let applied = false;
+            const inputs = document.querySelectorAll('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], textarea[name="cf-turnstile-response"]');
+            for (const inp of inputs) {{
+                inp.value = tok;
+                inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                applied = true;
+            }}
+            if (Array.isArray(window.__cbTsList)) {{
+                for (let i = window.__cbTsList.length - 1; i >= 0; i--) {{
+                    const item = window.__cbTsList[i];
+                    if (item && typeof item.callback === 'function') {{
+                        try {{ item.callback(tok); applied = true; }} catch (e) {{}}
+                    }}
+                }}
+            }}
+            return applied;
+        }}
+        """, default=False))
+
+    def solve_turnstile_via_api(self) -> bool:
+        """CAPTCHA_API_KEY tanımlıysa 2Captcha veya CapSolver API üzerinden Turnstile token'ını çözer."""
+        if not CAPTCHA_API_KEY:
+            return False
+        params = self._extract_turnstile_params()
+        sitekey = str(params.get("sitekey") or "").strip()
+        if not sitekey:
+            return False
+        page_url = self.page.url or self.base_url
+        provider = CAPTCHA_PROVIDER or "2captcha"
+        log(f"[*] Turnstile API çözücü ({provider}) devreye alınıyor...")
+        DASHBOARD.update(status="Doğrulama API ile çözülüyor...", status_tone="")
+
+        def _post_json(u: str, body: dict) -> dict:
+            req = urllib.request.Request(
+                u,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "chess-bot-solver"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            if provider == "capsolver":
+                task = {
+                    "type": "AntiTurnstileTaskProxyLess",
+                    "websiteURL": page_url,
+                    "websiteKey": sitekey,
+                }
+                meta = {}
+                if params.get("action"):
+                    meta["action"] = params["action"]
+                if params.get("cdata"):
+                    meta["cdata"] = params["cdata"]
+                if meta:
+                    task["metadata"] = meta
+                cr = _post_json("https://api.capsolver.com/createTask", {"clientKey": CAPTCHA_API_KEY, "task": task})
+                tid = cr.get("taskId")
+                if not tid:
+                    log(f"[!] CapSolver görev oluşturulamadı: {cr.get('errorDescription') or cr}")
+                    return False
+                token = ""
+                for _ in range(30):
+                    time.sleep(2.5)
+                    rr = _post_json("https://api.capsolver.com/getTaskResult", {"clientKey": CAPTCHA_API_KEY, "taskId": tid})
+                    if rr.get("status") == "ready":
+                        token = str((rr.get("solution") or {}).get("token") or "")
+                        break
+                    if rr.get("errorId", 0) != 0:
+                        log(f"[!] CapSolver hatası: {rr.get('errorDescription')}")
+                        return False
+            else:
+                task = {
+                    "type": "TurnstileTaskProxyless",
+                    "websiteURL": page_url,
+                    "websiteKey": sitekey,
+                }
+                if params.get("action"):
+                    task["action"] = params["action"]
+                if params.get("cdata"):
+                    task["data"] = params["cdata"]
+                if params.get("pagedata"):
+                    task["pagedata"] = params["pagedata"]
+                cr = _post_json("https://api.2captcha.com/createTask", {"clientKey": CAPTCHA_API_KEY, "task": task})
+                tid = cr.get("taskId")
+                if not tid:
+                    log(f"[!] 2Captcha görev oluşturulamadı: {cr.get('errorDescription') or cr}")
+                    return False
+                token = ""
+                for _ in range(30):
+                    time.sleep(3.0)
+                    rr = _post_json("https://api.2captcha.com/getTaskResult", {"clientKey": CAPTCHA_API_KEY, "taskId": tid})
+                    if rr.get("status") == "ready":
+                        token = str((rr.get("solution") or {}).get("token") or "")
+                        break
+                    if rr.get("errorId", 0) != 0:
+                        log(f"[!] 2Captcha hatası: {rr.get('errorDescription')}")
+                        return False
+
+            if not token:
+                log("[!] Turnstile API çözücü zaman aşımına uğradı.")
+                return False
+            if self._inject_turnstile_token(token):
+                log("[+] Turnstile doğrulaması API üzerinden başarıyla geçildi!")
+                time.sleep(1.5)
+                return True
+            log("[!] Turnstile token alındı ancak sayfa callback'ine enjekte edilemedi.")
+            return False
+        except Exception as e:
+            log(f"[!] Turnstile API çözücü hatası: {e}")
+            return False
+
     def click_turnstile(self, login_btn=None, allow_already_solved: bool = False) -> bool:
         if not allow_already_solved and not self.is_cf_interstitial() and self.is_turnstile_solved():
             if not self.has_turnstile_widget():
@@ -5291,9 +5534,22 @@ class BaseSiteAdapter:
         if not self.has_turnstile_widget():
             return False
 
-        # Kutucuğun Cloudflare iframe içinde tam çizilmesi için kısa nefes payı
-        time.sleep(1.5)
-        x_offsets = (28.0, 25.0, 32.0, 29.0)
+        # Cloudflare managed/non-interactive doğrulamasının kendi kendine tamamlanması için kısa bekleme
+        # (erken tıklamak dönen doğrulamayı sıfırlayabilir)
+        for _ in range(5):
+            time.sleep(0.5)
+            if self.has_connection_timeout_banner():
+                return False
+            if not self.is_cf_interstitial() and (not self.has_turnstile_widget() or (not allow_already_solved and self.is_turnstile_solved())):
+                log("[+] Cloudflare doğrulaması otomatik tamamlandı!")
+                time.sleep(0.6)
+                return True
+
+        # CAPTCHA_API_KEY tanımlıysa doğrudan API çözücüyü çalıştır
+        if CAPTCHA_API_KEY and self.solve_turnstile_via_api():
+            return True
+
+        x_offsets = (28.0, 34.0, 44.0, 26.0)
 
         for attempt in range(4):
             if self.has_connection_timeout_banner():
@@ -5319,9 +5575,14 @@ class BaseSiteAdapter:
                 time.sleep(1.2)
                 continue
 
-            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4 | x={cx:.0f}, y={cy:.0f})...")
+            # İlk 2 denemede X11 OS-level tıklama (xdotool varsa), diğerlerinde CDP HumanMouse kullan
+            use_os = (attempt in (1, 3))
+            mode_lbl = "X11" if use_os else "CDP"
+            log(f"[*] Cloudflare kutucuğu tıklanıyor ({attempt + 1}/4 | {mode_lbl} | x={cx:.0f}, y={cy:.0f})...")
             try:
-                self.mouse.click_at(cx, cy)
+                clicked_ok = self.mouse.os_click_at(cx, cy) if use_os else False
+                if not clicked_ok:
+                    self.mouse.click_at(cx, cy)
             except Exception:
                 time.sleep(1.5)
                 continue
@@ -5403,7 +5664,8 @@ class BaseSiteAdapter:
 
     def save_session(self):
         try:
-            cookies = self.context.cookies([self.base_url])
+            raw_cookies = self.context.cookies([self.base_url])
+            cookies, _ = strip_cloudflare_cookies(raw_cookies)
             if cookies:
                 if PANEL_TOKEN_ENV:
                     blob = encrypt_json_blob(cookies, PANEL_TOKEN_ENV)
@@ -6838,9 +7100,10 @@ class ChessComAdapter(BaseSiteAdapter):
                 return self.page.url
 
             if cycle < 3:
-                log("[!] Eşleşme/doğrulama zaman aşımına uğradı, sayfa yenilenerek tekrar deneniyor...")
-                DASHBOARD.update(status="Bağlantı yenileniyor, tekrar deneniyor...", status_tone="")
-                time.sleep(2.0)
+                log("[!] Eşleşme/doğrulama zaman aşımına uğradı, Cloudflare çerezleri sıfırlanıp tekrar deneniyor...")
+                DASHBOARD.update(status="Doğrulama yenileniyor, tekrar deneniyor...", status_tone="")
+                self.clear_cf_cookies_in_context()
+                time.sleep(2.5)
                 continue
 
         save_debug_screenshot(self.page, "debug_after_play_click.png")
@@ -8963,6 +9226,44 @@ def main():
         if proxy_cfg:
             launch_kwargs["proxy"] = proxy_cfg
         context = p.chromium.launch_persistent_context(**launch_kwargs)
+        if CAPTCHA_API_KEY:
+            log(f"[*] Turnstile API çözücü etkin ({CAPTCHA_PROVIDER}).")
+            try:
+                context.add_init_script("""
+                (() => {
+                    window.__cbTsList = [];
+                    const wrapTs = (obj) => {
+                        if (!obj || obj.__cbWrapped) return obj;
+                        const origRender = obj.render;
+                        if (typeof origRender === 'function') {
+                            obj.render = function(container, params) {
+                                try {
+                                    if (params && params.sitekey) {
+                                        window.__cbTsList.push({
+                                            sitekey: params.sitekey,
+                                            action: params.action || '',
+                                            cData: params.cData || '',
+                                            chlPageData: params.chlPageData || '',
+                                            callback: params.callback || null
+                                        });
+                                    }
+                                } catch (e) {}
+                                return origRender.apply(this, arguments);
+                            };
+                        }
+                        obj.__cbWrapped = true;
+                        return obj;
+                    };
+                    let _ts = window.turnstile ? wrapTs(window.turnstile) : undefined;
+                    Object.defineProperty(window, 'turnstile', {
+                        configurable: true,
+                        get() { return _ts; },
+                        set(v) { _ts = wrapTs(v); }
+                    });
+                })();
+                """)
+            except Exception:
+                pass
         page = context.pages[0] if context.pages else context.new_page()
         mouse = HumanMouse(page)
         adapter = build_adapter(context, page, mouse)
