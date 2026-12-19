@@ -1708,6 +1708,7 @@ function updatePlayerRows(s, effectiveBlack) {
     botRow.classList.toggle("loser-row", topWon);
   }
   document.getElementById("turnInfo").textContent = isOverNow ? "Maç Bitti" : (myTurn ? "Sıra: Bot" : "Sıra: Rakip");
+  if (typeof SmoothClock !== "undefined") SmoothClock.paint();
 }
 
 function redrawCurrentView(animSpec = null) {
@@ -1765,6 +1766,7 @@ function jumpToPly(targetPly, playStepSound = true) {
 
 function render(s) {
   latestState = s;
+  if (typeof SmoothClock !== "undefined") SmoothClock.syncFromState(s);
   const dot = document.getElementById("dot");
   dot.className = "dot live";
   if (typeof updateDirectTunnelButton === "function") updateDirectTunnelButton(false);
@@ -2677,6 +2679,138 @@ async function poll() {
   }
 }
 
+// ===================== AKICI YEREL SAAT İNTERPOLASYONU =====================
+const SmoothClock = (() => {
+  const st = {
+    mySec: null, oppSec: null,
+    myMs: 0, oppMs: 0,
+    myTenths: false, oppTenths: false,
+    started: false, initMy: null, initOpp: null,
+    lastTurn: "", lastGameSig: ""
+  };
+
+  function syncFromState(s) {
+    if (!s) return;
+    const now = Date.now();
+    const gSig = `${s.game_idx || 0}|${s.game_url || ""}`;
+    const isNew = Boolean(st.lastGameSig && gSig !== st.lastGameSig);
+    st.lastGameSig = gSig;
+    if (isNew) {
+      st.mySec = null; st.oppSec = null; st.myMs = 0; st.oppMs = 0;
+      st.started = false; st.initMy = null; st.initOpp = null; st.lastTurn = "";
+    }
+    const myStr = s.my_clock || "--:--";
+    const oppStr = s.opp_clock || "--:--";
+    const srvMy = (typeof s.my_clock_sec === "number") ? s.my_clock_sec : parseClockSeconds(myStr);
+    const srvOpp = (typeof s.opp_clock_sec === "number") ? s.opp_clock_sec : parseClockSeconds(oppStr);
+    st.myTenths = String(myStr).includes(".");
+    st.oppTenths = String(oppStr).includes(".");
+
+    if (srvMy !== null && st.initMy === null) st.initMy = srvMy;
+    if (srvOpp !== null && st.initOpp === null) st.initOpp = srvOpp;
+    if (s.clock_running || (Array.isArray(s.moves_san) && s.moves_san.length >= 2) ||
+        (srvMy !== null && st.initMy !== null && srvMy < st.initMy - 0.05) ||
+        (srvOpp !== null && st.initOpp !== null && srvOpp < st.initOpp - 0.05)) {
+      st.started = true;
+    }
+
+    const serverBlack = s.orientation === "black";
+    const turn = s.turn || "white";
+    const myTurn = (serverBlack && turn === "black") || (!serverBlack && turn === "white");
+    const turnChanged = Boolean(st.lastTurn && st.lastTurn !== turn);
+    st.lastTurn = turn;
+
+    const liveTicking = !s.game_over && !s.paused && st.started;
+
+    function syncOne(isMine, srv) {
+      const prev = isMine ? st.mySec : st.oppSec;
+      const prevMs = isMine ? st.myMs : st.oppMs;
+      const running = liveTicking && (isMine ? myTurn : !myTurn);
+      let nextSec = srv;
+      let nextMs = now;
+      if (srv === null) {
+        nextSec = null;
+      } else if (prev !== null && !isNew && !turnChanged && running) {
+        const local = Math.max(0, prev - (now - prevMs) / 1000.0);
+        if (srv < local - 0.15 || srv > local + 2.0) {
+          nextSec = srv; nextMs = now;
+        } else {
+          nextSec = prev; nextMs = prevMs;
+        }
+      }
+      if (isMine) { st.mySec = nextSec; st.myMs = nextMs; }
+      else { st.oppSec = nextSec; st.oppMs = nextMs; }
+    }
+    syncOne(true, srvMy);
+    syncOne(false, srvOpp);
+  }
+
+  function currentSec(isMine, s) {
+    const base = isMine ? st.mySec : st.oppSec;
+    if (base === null) return null;
+    if (!s || s.game_over || s.paused || !st.started) return base;
+    const serverBlack = s.orientation === "black";
+    const turn = s.turn || "white";
+    const myTurn = (serverBlack && turn === "black") || (!serverBlack && turn === "white");
+    const running = isMine ? myTurn : !myTurn;
+    if (!running) return base;
+    const anchorMs = isMine ? st.myMs : st.oppMs;
+    return Math.max(0, base - (Date.now() - anchorMs) / 1000.0);
+  }
+
+  function fmt(sec, fallback, showTenths) {
+    if (sec === null || Number.isNaN(sec)) return fallback || "--:--";
+    if (sec <= 0) return showTenths ? "0:00.0" : "0:00";
+    if (sec < 10 || (showTenths && sec < 20)) {
+      const whole = Math.floor(sec);
+      const tenths = Math.floor((sec - whole) * 10);
+      const m = Math.floor(whole / 60);
+      const s = whole % 60;
+      return `${m}:${String(s).padStart(2, "0")}.${tenths}`;
+    }
+    const ceiled = Math.ceil(sec);
+    const m = Math.floor(ceiled / 60);
+    const s = ceiled % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function paint() {
+    const s = latestState;
+    if (!s) return;
+    const serverBlack = s.orientation === "black";
+    const effectiveBlack = userFlipped ? !serverBlack : serverBlack;
+    const swapped = effectiveBlack !== serverBlack;
+    const isOver = Boolean(s.game_over);
+    const turn = s.turn || "white";
+    const myTurn = (serverBlack && turn === "black") || (!serverBlack && turn === "white");
+
+    const myS = currentSec(true, s);
+    const oppS = currentSec(false, s);
+    const topSec = swapped ? myS : oppS;
+    const botSec = swapped ? oppS : myS;
+    const topStr = fmt(topSec, swapped ? s.my_clock : s.opp_clock, swapped ? st.myTenths : st.oppTenths);
+    const botStr = fmt(botSec, swapped ? s.opp_clock : s.my_clock, swapped ? st.oppTenths : st.myTenths);
+    const topActive = !isOver && (swapped ? myTurn : !myTurn);
+    const botActive = !isOver && (swapped ? !myTurn : myTurn);
+
+    const topEl = document.getElementById("topClock");
+    const botEl = document.getElementById("botClock");
+    if (topEl) {
+      topEl.textContent = topStr;
+      topEl.classList.toggle("low", !isOver && topSec !== null && topSec < 30 && topSec >= 15);
+      topEl.classList.toggle("critical", !isOver && topSec !== null && topSec < 15 && topActive);
+    }
+    if (botEl) {
+      botEl.textContent = botStr;
+      botEl.classList.toggle("low", !isOver && botSec !== null && botSec < 30 && botSec >= 15);
+      botEl.classList.toggle("critical", !isOver && botSec !== null && botSec < 15 && botActive);
+    }
+  }
+
+  setInterval(paint, 200);
+  return { syncFromState, paint };
+})();
+
 initControls();
 initControlMenu();
 poll();
@@ -2778,6 +2912,9 @@ class LiveDashboard:
             "opp_rating": "",
             "my_clock": "--:--",
             "opp_clock": "--:--",
+            "my_clock_sec": None,
+            "opp_clock_sec": None,
+            "clock_running": False,
             "last_move_meta": "--",
             "logs": [],
         }
@@ -3030,6 +3167,9 @@ class LiveDashboard:
             self.state["game_over_reason"] = ""
             self.state["game_over_reason_code"] = ""
             self.state["game_over_tone"] = ""
+            self.state["my_clock_sec"] = None
+            self.state["opp_clock_sec"] = None
+            self.state["clock_running"] = False
             self.state["history"] = [{
                 "fen": chess.STARTING_BOARD_FEN,
                 "uci": "",
@@ -8386,6 +8526,8 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
     desync_since: float | None = None
     consecutive_move_failures = 0
     zero_clock_since: dict[str, float | None] = {"me": None, "opp": None}
+    init_clocks: dict[str, float | None] = {"me": None, "opp": None}
+    clocks_started = False
 
     DASHBOARD.reset_board_history()
     players_info = adapter.get_players_info(is_black=is_black)
@@ -8479,8 +8621,22 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         return None
 
     def update_clocks_and_zero_tracker() -> tuple[float | None, str, str]:
+        nonlocal clocks_started
         my_sec, opp_sec, my_str, opp_str = adapter.get_clocks()
         now_ts = time.time()
+        if my_sec is not None and init_clocks["me"] is None:
+            init_clocks["me"] = my_sec
+        if opp_sec is not None and init_clocks["opp"] is None:
+            init_clocks["opp"] = opp_sec
+
+        if not clocks_started:
+            if (
+                len(board.move_stack) >= 2
+                or (my_sec is not None and init_clocks["me"] is not None and my_sec < init_clocks["me"] - 0.05)
+                or (opp_sec is not None and init_clocks["opp"] is not None and opp_sec < init_clocks["opp"] - 0.05)
+            ):
+                clocks_started = True
+
         if my_sec is not None and my_sec <= 0.01:
             if zero_clock_since["me"] is None:
                 zero_clock_since["me"] = now_ts
@@ -8493,7 +8649,13 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
         else:
             zero_clock_since["opp"] = None
 
-        DASHBOARD.update(my_clock=my_str, opp_clock=opp_str)
+        DASHBOARD.update(
+            my_clock=my_str,
+            opp_clock=opp_str,
+            my_clock_sec=round(my_sec, 2) if my_sec is not None else None,
+            opp_clock_sec=round(opp_sec, 2) if opp_sec is not None else None,
+            clock_running=clocks_started,
+        )
         return my_sec, my_str, opp_str
 
     def finish_game(info: dict):
@@ -8525,6 +8687,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
             status=summary,
             status_tone=tone,
             game_over=True,
+            clock_running=False,
             game_over_outcome=outcome,
             game_over_reason=reason,
             game_over_reason_code=reason_code,
@@ -8553,10 +8716,18 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
 
     while True:
         now = time.time()
-        if now - last_clock_sync >= 1.0:
+        if now - last_clock_sync >= 0.5:
             last_clock_sync = now
             update_clocks_and_zero_tracker()
-        if now - last_player_sync >= 3.0:
+        with DASHBOARD.lock:
+            _players_ready = bool(
+                DASHBOARD.state.get("my_name")
+                and DASHBOARD.state.get("my_rating")
+                and DASHBOARD.state.get("opp_name")
+                and DASHBOARD.state.get("opp_rating")
+            )
+        _player_interval = 15.0 if _players_ready else 3.0
+        if now - last_player_sync >= _player_interval:
             last_player_sync = now
             try:
                 live_url = adapter.page.url or ""
@@ -8611,7 +8782,7 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 if DASHBOARD.is_stop_requested() or DASHBOARD.is_paused():
                     stopped_or_paused = True
                     break
-                if (time.time() - last_clock_sync) >= 1.0:
+                if (time.time() - last_clock_sync) >= 0.5:
                     last_clock_sync = time.time()
                     update_clocks_and_zero_tracker()
                 aborted_mid_think = detect_any_game_over()
@@ -8676,6 +8847,8 @@ def play_single_game(adapter: BaseSiteAdapter, engine, game_url: str):
                 mate_white=mate_w,
                 override_san_list=adapter.get_move_list_san() or None,
             )
+            last_clock_sync = time.time()
+            update_clocks_and_zero_tracker()
             DASHBOARD.update(status="Rakip bekleniyor...", status_tone="")
         else:
             adapter.check_claim_victory()
